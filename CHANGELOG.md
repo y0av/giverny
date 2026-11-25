@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Starts on stock Fedora and KDE.** With none of the monospace fonts it
+  looked for, Giverny panicked at launch. It now also tries Hack, Noto Sans
+  Mono, Liberation Mono, Adwaita Mono and the FiraCode Nerd Font names, and
+  failing all of them uses any monospaced font installed.
+
 ## v1.8.0 — 2026-11-17
 
 - **Splits.** `Ctrl+Shift+D` and `Ctrl+Shift+S` split the terminal right or

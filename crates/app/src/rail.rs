@@ -742,9 +742,12 @@ pub fn show(app: &mut App, ui: &mut Ui) -> Vec<Action> {
     let fg = app.chrome.fg;
 
     // Bottom section first (panel-inside-panel): hooks banner + usage meters.
+    // No fill of its own: the rail has already painted one, and a second
+    // layer makes this corner more opaque than the rest of a see-through rail.
     egui::Panel::bottom("rail-bottom")
         .resizable(false)
         .show_separator_line(true)
+        .frame(egui::Frame::side_top_panel(ui.style()).fill(Color32::TRANSPARENT))
         .show(ui, |ui| {
             wslg_banner(app, ui, &mut actions);
             update_banner(app, ui, &mut actions);

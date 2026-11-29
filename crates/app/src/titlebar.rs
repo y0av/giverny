@@ -325,6 +325,13 @@ impl Maximize {
             return;
         };
         let ppp = ctx.pixels_per_point();
+        // Not onto a monitor since unplugged (#544): onto the one the window
+        // is on now.
+        let window = ctx.input(|i| i.viewport().inner_rect).map(|w| px(w, ppp));
+        let r = match (x_monitors(), window) {
+            (Some(screens), Some(window)) => kept_on_a_screen(r, window, &screens),
+            _ => r,
+        };
         self.place(ctx, corner.unwrap_or(r.min / ppp), r.size() / ppp);
     }
 
@@ -513,6 +520,17 @@ fn screen_of(window: egui::Rect, screens: &[egui::Rect]) -> Option<egui::Rect> {
     })
 }
 
+/// `restore`, or, when it is off every one of `screens` (its monitor went
+/// away, #544), the same size in the middle of the one `window` is on.
+fn kept_on_a_screen(restore: egui::Rect, window: egui::Rect, screens: &[egui::Rect]) -> egui::Rect {
+    if screens.iter().any(|s| s.intersect(restore).is_positive()) {
+        return restore;
+    }
+    screen_of(window, screens).map_or(restore, |screen| {
+        egui::Rect::from_center_size(screen.center(), restore.size().min(screen.size()))
+    })
+}
+
 /// Whether a saved work area (`[x, y, w, h]`, physical pixels) still lies
 /// on one of X's monitors — so not one saved before #540 in Windows'
 /// coordinates, or on a monitor since unplugged. True when X will not say.
@@ -540,52 +558,68 @@ fn x_monitors() -> Option<Vec<egui::Rect>> {
 /// Ask X for its monitors, on a connection of its own; `None` where there
 /// is no X, or no RandR 1.5 on it.
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
-fn read_x_monitors() -> Option<Vec<egui::Rect>> {
+pub(crate) fn read_x_monitors() -> Option<Vec<egui::Rect>> {
     use x11_dl::{xlib, xrandr};
     let xlib = xlib::Xlib::open().ok()?;
     let xrandr = xrandr::Xrandr::open().ok()?;
-    // SAFETY: a display of its own, opened, used and closed right here; the
-    // monitor list is read before it is freed.
+    // SAFETY: a display of its own, opened, used and closed right here.
     unsafe {
         let display = (xlib.XOpenDisplay)(std::ptr::null());
         if display.is_null() {
             return None;
         }
-        let (mut event, mut error, mut major, mut minor) = (0, 0, 0, 0);
-        let mut screens = None;
-        // Asked of a server without RandR 1.5, `XRRGetMonitors` is an X
-        // error, which by default ends the process.
-        if (xrandr.XRRQueryExtension)(display, &mut event, &mut error) != 0
-            && (xrandr.XRRQueryVersion)(display, &mut major, &mut minor) != 0
-            && (major, minor) >= (1, 5)
-        {
-            let root = (xlib.XDefaultRootWindow)(display);
-            let mut n = 0;
-            let list = (xrandr.XRRGetMonitors)(display, root, xlib::True, &mut n);
-            if !list.is_null() {
-                let mut found: Vec<egui::Rect> =
-                    std::slice::from_raw_parts(list, usize::try_from(n).unwrap_or(0))
-                        .iter()
-                        .map(|m| {
-                            egui::Rect::from_min_size(
-                                egui::pos2(m.x as f32, m.y as f32),
-                                egui::vec2(m.width as f32, m.height as f32),
-                            )
-                        })
-                        .filter(|r| r.width() > 0.0 && r.height() > 0.0)
-                        .collect();
-                (xrandr.XRRFreeMonitors)(list);
-                found.sort_by(|a, b| {
-                    a.min
-                        .x
-                        .total_cmp(&b.min.x)
-                        .then(a.min.y.total_cmp(&b.min.y))
-                });
-                screens = (!found.is_empty()).then_some(found);
-            }
-        }
+        let screens = x_monitors_on(&xlib, &xrandr, display);
         (xlib.XCloseDisplay)(display);
         screens
+    }
+}
+
+/// [`read_x_monitors`] on a connection already open.
+///
+/// # Safety
+/// `display` is an open connection, used by no other thread meanwhile.
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+pub(crate) unsafe fn x_monitors_on(
+    xlib: &x11_dl::xlib::Xlib,
+    xrandr: &x11_dl::xrandr::Xrandr,
+    display: *mut x11_dl::xlib::Display,
+) -> Option<Vec<egui::Rect>> {
+    // SAFETY: the monitor list is read before it is freed.
+    unsafe {
+        let (mut event, mut error, mut major, mut minor) = (0, 0, 0, 0);
+        // Asked of a server without RandR 1.5, `XRRGetMonitors` is an X
+        // error, which by default ends the process.
+        if (xrandr.XRRQueryExtension)(display, &mut event, &mut error) == 0
+            || (xrandr.XRRQueryVersion)(display, &mut major, &mut minor) == 0
+            || (major, minor) < (1, 5)
+        {
+            return None;
+        }
+        let root = (xlib.XDefaultRootWindow)(display);
+        let mut n = 0;
+        let list = (xrandr.XRRGetMonitors)(display, root, x11_dl::xlib::True, &mut n);
+        if list.is_null() {
+            return None;
+        }
+        let mut found: Vec<egui::Rect> =
+            std::slice::from_raw_parts(list, usize::try_from(n).unwrap_or(0))
+                .iter()
+                .map(|m| {
+                    egui::Rect::from_min_size(
+                        egui::pos2(m.x as f32, m.y as f32),
+                        egui::vec2(m.width as f32, m.height as f32),
+                    )
+                })
+                .filter(|r| r.width() > 0.0 && r.height() > 0.0)
+                .collect();
+        (xrandr.XRRFreeMonitors)(list);
+        found.sort_by(|a, b| {
+            a.min
+                .x
+                .total_cmp(&b.min.x)
+                .then(a.min.y.total_cmp(&b.min.y))
+        });
+        (!found.is_empty()).then_some(found)
     }
 }
 
@@ -964,6 +998,25 @@ mod tests {
             screen_of(r(100.0, 50.0, 400.0, 300.0), &screens),
             Some(screens[0])
         );
+    }
+
+    #[test]
+    fn a_restore_rect_on_an_unplugged_monitor_comes_onto_the_one_left() {
+        let laptop = r(0.0, 0.0, 2880.0, 1800.0);
+        let maximised = r(0.0, 0.0, 2880.0, 1716.0);
+        // It was on the 2560×1080 screen right of the laptop.
+        assert_eq!(
+            kept_on_a_screen(r(3000.0, 100.0, 1600.0, 900.0), maximised, &[laptop]),
+            r(640.0, 450.0, 1600.0, 900.0)
+        );
+        // Bigger than the screen left: no bigger than it.
+        assert_eq!(
+            kept_on_a_screen(r(3000.0, 0.0, 3000.0, 2000.0), maximised, &[laptop]),
+            laptop
+        );
+        // Still on a monitor, even partly: left where it is.
+        let partly = r(2500.0, 100.0, 1600.0, 900.0);
+        assert_eq!(kept_on_a_screen(partly, maximised, &[laptop]), partly);
     }
 
     #[test]

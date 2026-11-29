@@ -28,6 +28,8 @@ mod wslg;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
 mod wslg_cursor;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+mod wslg_lost;
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
 mod wslg_watchdog;
 
 use std::collections::{HashMap, HashSet};
@@ -1754,6 +1756,11 @@ impl App {
             })
         })
         .flatten();
+        // A window left on a monitor that went away, put back on one (#544).
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+        if frameless {
+            wslg_lost::watch();
+        }
         let codex = codex_watch::CodexWatch::new(
             &cfg.codex,
             Some(paths.base().join("state/codex-usage.json")),

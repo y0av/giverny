@@ -486,6 +486,7 @@ pub fn resume_command(
     }
     let home = target.home.to_string_lossy();
     let cwd = cwd.to_string_lossy();
+    let executable = target.shell_executable();
     let quote = |s: &str| {
         if shell == ResumeShell::PowerShell {
             format!("'{}'", s.replace('\'', "''"))
@@ -493,7 +494,7 @@ pub fn resume_command(
             giverny_codex::quote(s)
         }
     };
-    if [home.as_ref(), cwd.as_ref(), target.executable.as_str()]
+    if [home.as_ref(), cwd.as_ref(), executable.as_str()]
         .iter()
         .any(|s| s.chars().any(char::is_control))
     {
@@ -502,7 +503,7 @@ pub fn resume_command(
     if shell == ResumeShell::Cmd {
         // Percent expansion and delayed expansion occur even inside quotes.
         // Refuse those uncommon filenames rather than reinterpret them.
-        if [home.as_ref(), cwd.as_ref(), target.executable.as_str()]
+        if [home.as_ref(), cwd.as_ref(), executable.as_str()]
             .iter()
             .any(|s| s.contains(['%', '!', '"', '^']))
         {
@@ -511,7 +512,7 @@ pub fn resume_command(
         return Some(
             format!(
                 "set \"CODEX_HOME={}\" && \"{}\" resume {} --cd \"{}\"\r",
-                home, target.executable, id, cwd
+                home, executable, id, cwd
             )
             .into_bytes(),
         );
@@ -521,7 +522,7 @@ pub fn resume_command(
             format!(
                 "$env:CODEX_HOME={}; & {} resume {} --cd {}\r",
                 quote(&home),
-                quote(&target.executable),
+                quote(&executable),
                 quote(id),
                 quote(&cwd)
             )
@@ -530,7 +531,7 @@ pub fn resume_command(
             format!(
                 "env CODEX_HOME={} {} resume {} --cd {}\r",
                 quote(&home),
-                quote(&target.executable),
+                quote(&executable),
                 quote(id),
                 quote(&cwd)
             )

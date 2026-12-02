@@ -9,6 +9,13 @@
 - **Claude Code's spinner draws on Fedora.** Without DejaVu, no fallback
   font had braille, so the spinner had no glyph. Adwaita Mono and Noto Sans
   Symbols 2 are now tried as fallbacks.
+- **Codex usage keeps updating after a Node upgrade.** Launched from the
+  desktop, Giverny could not find a Codex installed through nvm, and a path
+  set in Settings broke when nvm removed that Node version: the meters froze
+  on the last reading. Giverny now looks on PATH and then in the usual
+  install folders, newest nvm version first, and uses that when the
+  configured path no longer exists. Inside WSL it also asks an interactive
+  bash, where nvm adds itself.
 
 ## v1.8.0 — 2026-11-17
 

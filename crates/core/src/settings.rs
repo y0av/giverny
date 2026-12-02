@@ -468,7 +468,7 @@ pub const SETTINGS: &[SettingDef] = &[
         key: "codex.executable",
         label: "Codex executable",
         section: Section::Codex,
-        doc: "Executable name on PATH, or an explicit path.",
+        doc: "Executable name or explicit path. Searched on PATH and common install folders; a missing path falls back to that search.",
         note: &[],
         needs_restart: false,
         kind: Kind::Text {

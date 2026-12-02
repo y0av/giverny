@@ -106,14 +106,22 @@ shell syntax; cmd.exe filenames requiring unsafe expansion are refused.
 ## Portable configuration and Windows/WSL
 
 Defaults work through PATH and `CODEX_HOME`; no particular package manager,
-username, model or installation directory is assumed. `codex.executable` accepts
-an executable name or explicit path. Set it if a desktop launch does not inherit
-the PATH your shell uses. `codex.home` accepts an explicit home directory;
-leave it empty to use the environment and standard default.
+username, model or installation directory is assumed. A desktop launch rarely
+has the PATH your shell uses, so after PATH Giverny also searches the usual
+install folders: `~/.local/bin`, `~/.npm-global/bin`, `~/.bun/bin`,
+`~/.volta/bin`, nvm's per-version folders (newest first), `/usr/local/bin` and
+`/opt/homebrew/bin`. `codex.executable` accepts an executable name or explicit
+path; leave it as `codex` unless you need a particular copy. An explicit path
+that no longer exists, such as one inside a Node version nvm has removed, falls
+back to the same search. `giverny doctor` shows which file is used.
+`codex.home` accepts an explicit home directory; leave it empty to use the
+environment and standard default.
 
 Windows discovers default Codex homes in installed WSL distributions as well
 as the native home. Hook paths are accessed through the corresponding WSL
-share, but helper processes run inside their distribution. A saved WSL session
+share, but helper processes run inside their distribution, where Codex is
+looked up on the login shell's PATH and then through an interactive bash, which
+is where nvm puts it. A saved WSL session
 returns to that distribution. A custom WSL home can be selected with its UNC
 path in `codex.home`. Hook callbacks carry the distribution identity explicitly,
 so identical Unix paths in different distributions remain distinct.

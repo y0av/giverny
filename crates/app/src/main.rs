@@ -5244,7 +5244,17 @@ fn codex_doctor() {
         }
     );
     let target = giverny_codex::Target::native(&cfg.executable, &cfg.home);
-    println!("  executable {}", target.executable);
+    match target.program() {
+        Some(found) if found.as_os_str() == target.executable.as_str() => {
+            println!("  executable {}", found.display())
+        }
+        Some(found) => println!(
+            "  executable {} (configured: {})",
+            found.display(),
+            target.executable
+        ),
+        None => println!("  executable {} (not found)", target.executable),
+    }
     println!(
         "  version    {}",
         giverny_codex::version(&target).unwrap_or_else(|e| format!("unavailable: {e}"))

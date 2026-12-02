@@ -26,7 +26,7 @@ Everything in `~/.config/giverny/config.toml`, and everything in the settings sc
 | `behavior.restore_apps` | 26 programs | Full-screen programs a restored tab may start again by itself. |
 | `behavior.extra_profile_dirs` | `[]` | Account directories kept somewhere Giverny would not find on its own. Takes effect on restart. |
 | `codex.enabled` | `true` | Show detected Codex accounts and usage automatically. Turn off to disable integration. |
-| `codex.executable` | `"codex"` | Executable name on PATH, or an explicit path. |
+| `codex.executable` | `"codex"` | Executable name or explicit path. Searched on PATH and common install folders; a missing path falls back to that search. |
 | `codex.home` | `""` | Empty uses CODEX_HOME, then the default .codex directory. |
 | `codex.restore` | `"auto"` | Auto reconnects saved conversations on tab focus; prompt asks first; off skips restore. One of: auto, prompt, off. |
 | `codex.usage_refresh_minutes` | `10` | Minutes between Codex usage requests. Zero means manual refresh only. |

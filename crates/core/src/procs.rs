@@ -344,8 +344,10 @@ mod tests {
     fn finds_the_command_a_shell_is_running() {
         use std::process::{Command, Stdio};
         // A shell whose child is a long sleep: the child is the foreground.
+        // The trailing `:` keeps the shell alive as the parent; bash (which is
+        // /bin/sh on Fedora) would otherwise exec a lone command in its place.
         let mut shell = Command::new("/bin/sh")
-            .args(["-c", "sleep 5"])
+            .args(["-c", "sleep 5; :"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .spawn()

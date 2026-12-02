@@ -6,6 +6,9 @@
   looked for, Giverny panicked at launch. It now also tries Hack, Noto Sans
   Mono, Liberation Mono, Adwaita Mono and the FiraCode Nerd Font names, and
   failing all of them uses any monospaced font installed.
+- **Claude Code's spinner draws on Fedora.** Without DejaVu, no fallback
+  font had braille, so the spinner had no glyph. Adwaita Mono and Noto Sans
+  Symbols 2 are now tried as fallbacks.
 
 ## v1.8.0 — 2026-11-17
 

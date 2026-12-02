@@ -55,6 +55,11 @@ const FALLBACK_CANDIDATES: &[&str] = &[
     "DejaVu Sans",
     // Fedora ships no DejaVu: its generic face for box drawing and the rest.
     "Noto Sans Mono",
+    // Noto Sans Mono has no braille, so Claude Code's spinner had no face on
+    // Fedora. Adwaita Mono, its default monospace, does; Noto Sans Symbols 2
+    // covers braille and the arrows and dingbats where no Adwaita is.
+    "Adwaita Mono",
+    "Noto Sans Symbols 2",
     // Every name above is a Linux one. On a Mac with none of them the
     // primary resolves to fontdb's generic monospace, Courier New, which has
     // no ❯, ☐ or ✔, so Claude Code's pointer and checkboxes drew as blanks.

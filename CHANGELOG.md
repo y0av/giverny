@@ -27,6 +27,11 @@
 - **Settings has its own row at the foot of the rail.** The way in was a
   small gear in the accounts heading, easy to miss and easy to read as the
   accounts' own settings. `Ctrl+,` still opens it.
+- **egui 0.38.** The UI toolkit moves up three releases. Buttons and
+  selections are a little rounder and lists a little roomier; scroll areas
+  rubber-band at their ends. The busy-loop fix Giverny carried for a
+  minimized window is now upstream, and so is the end of the input-method
+  echo. Building from source needs Rust 1.95 or later.
 - **Idle means idle again on KDE Plasma.** With an input method running, such
   as Plasma's on-screen keyboard, a focused Giverny window drew 60 frames a
   second and kept a CPU core busy while nothing on screen changed. Each

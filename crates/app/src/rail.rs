@@ -41,7 +41,7 @@ fn anim_time() -> f64 {
 /// for a frame.
 fn animating(ui: &Ui) -> bool {
     ui.ctx()
-        .data(|d| d.get_temp(egui::Id::new(ANIMATE_ID)))
+        .data(|d| d.get_temp(egui::Id::unique(ANIMATE_ID)))
         .unwrap_or(true)
 }
 
@@ -775,7 +775,7 @@ pub fn show(app: &mut App, ui: &mut Ui) -> Vec<Action> {
     app.row_rects.clear();
     let animate = app.cfg.rail.animate;
     ui.ctx()
-        .data_mut(|d| d.insert_temp(egui::Id::new(ANIMATE_ID), animate));
+        .data_mut(|d| d.insert_temp(egui::Id::unique(ANIMATE_ID), animate));
 
     // Precollect display data so rendering never borrows the workspace.
     let cats = groups(app);
@@ -1023,7 +1023,11 @@ fn view_switch(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
             Pos2::new(track.min.x + half * index as f32, track.min.y),
             Vec2::new(half, H),
         );
-        let resp = ui.interact(seg, ui.id().with(("rail-view", index)), Sense::click());
+        let resp = ui.interact(
+            seg,
+            ui.scope_id().with(("rail-view", index)),
+            Sense::click(),
+        );
         let selected = current == view;
         if selected {
             p.rect_filled(seg.shrink(2.0), 5.0, c.accent.gamma_multiply(0.20));
@@ -1344,7 +1348,7 @@ fn category_header(
     );
     let plus = ui.interact(
         plus_rect,
-        ui.id().with(("cat-plus", &cat.name, cat.category.0)),
+        ui.scope_id().with(("cat-plus", &cat.name, cat.category.0)),
         Sense::click(),
     );
     p.text(
@@ -1906,7 +1910,11 @@ fn tab_row(
         let open = app.unfolded.contains(&gid);
         let at = Pos2::new(rect.min.x + 19.0, rect.min.y + 13.0);
         let hit = Rect::from_center_size(at, Vec2::splat(14.0));
-        let caret = ui.interact(hit, ui.id().with(("split-caret", gid.0)), Sense::click());
+        let caret = ui.interact(
+            hit,
+            ui.scope_id().with(("split-caret", gid.0)),
+            Sense::click(),
+        );
         let color = if caret.hovered() { fg } else { dim };
         let pts = if open {
             vec![
@@ -2014,7 +2022,7 @@ fn tab_row(
         );
         let close = ui.interact(
             close_rect,
-            ui.id().with(("tab-close", row.id.0)),
+            ui.scope_id().with(("tab-close", row.id.0)),
             Sense::click(),
         );
         p.text(
@@ -2276,7 +2284,7 @@ fn wslg_banner(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
 fn wslg_fix_command(ui: &mut Ui, c: &crate::chrome::Chrome, command: &str, id: &str) {
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        let copied_id = ui.id().with(id).with("copied");
+        let copied_id = ui.scope_id().with(id).with("copied");
         let copied = ui.data(|d| d.get_temp::<bool>(copied_id).unwrap_or(false));
         if ui
             .small_button(if copied { "copied" } else { "copy" })
@@ -2637,7 +2645,7 @@ fn settings_row(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
         Pos2::new(right - 8.0, row.max.y - 6.0),
     );
     let response = ui
-        .interact(rect, ui.id().with("rail-settings"), Sense::click())
+        .interact(rect, ui.scope_id().with("rail-settings"), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
     let open = app.settings.is_some();
     let p = ui.painter_at(rect.expand(1.0));
@@ -2972,15 +2980,16 @@ fn truncate_chars(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_frame::RunFrame;
 
     /// The delay the rail asks for in one frame that draws a spinner and a
     /// pulse on screen, with `rail.animate` at `animate`, and the spinner's
     /// angle (`None`: no spinner drawn).
     fn rail_wake(ctx: &egui::Context, animate: bool) -> (std::time::Duration, Option<f64>) {
         let mut turns = None;
-        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let out = ctx.run_frame(egui::RawInput::default(), |ui| {
             ui.ctx()
-                .data_mut(|d| d.insert_temp(egui::Id::new(ANIMATE_ID), animate));
+                .data_mut(|d| d.insert_temp(egui::Id::unique(ANIMATE_ID), animate));
             let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(10.0));
             turns = spin(ui, rect);
             keep_spinning(ui, rect);
@@ -3069,7 +3078,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut out = None;
         for _ in 0..2 {
-            out = Some(ctx.run_ui(egui::RawInput::default(), |ui| {
+            out = Some(ctx.run_frame(egui::RawInput::default(), |ui| {
                 let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(10.0));
                 busy(
                     ui,
@@ -3092,9 +3101,9 @@ mod tests {
     fn a_still_rail_holds_the_calm_ring_full() {
         let ctx = egui::Context::default();
         let frame = |mark: BusyMark| {
-            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let out = ctx.run_frame(egui::RawInput::default(), |ui| {
                 ui.ctx()
-                    .data_mut(|d| d.insert_temp(egui::Id::new(ANIMATE_ID), false));
+                    .data_mut(|d| d.insert_temp(egui::Id::unique(ANIMATE_ID), false));
                 let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(10.0));
                 busy(ui, ui.painter(), rect, rect.center(), Color32::WHITE, mark);
             });
@@ -3172,9 +3181,9 @@ mod tests {
         let ctx = egui::Context::default();
         let faded = Color32::RED.gamma_multiply(WAVE_REST);
         let frame = |animate: bool| {
-            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let out = ctx.run_frame(egui::RawInput::default(), |ui| {
                 ui.ctx()
-                    .data_mut(|d| d.insert_temp(egui::Id::new(ANIMATE_ID), animate));
+                    .data_mut(|d| d.insert_temp(egui::Id::unique(ANIMATE_ID), animate));
                 let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(10.0));
                 shell_dots(ui, ui.painter(), rect, rect.center(), Color32::RED);
             });
@@ -3255,9 +3264,9 @@ mod tests {
                 let mut out = None;
                 let mut name_end = 0.0;
                 for _ in 0..3 {
-                    out = Some(ctx.run_ui(egui::RawInput::default(), |ui| {
+                    out = Some(ctx.run_frame(egui::RawInput::default(), |ui| {
                         ui.ctx()
-                            .data_mut(|d| d.insert_temp(egui::Id::new(ANIMATE_ID), animate));
+                            .data_mut(|d| d.insert_temp(egui::Id::unique(ANIMATE_ID), animate));
                         name_end =
                             header_badges(ui.painter(), 10.0, 200.0, &cat, Color32::GRAY, 1.0);
                     }));
@@ -3640,7 +3649,7 @@ mod tests {
     fn painted_at(ppp: f32, paint: impl Fn(&egui::Painter)) -> Vec<egui::Shape> {
         let ctx = egui::Context::default();
         ctx.set_pixels_per_point(ppp);
-        let out = ctx.run_ui(egui::RawInput::default(), |ui| paint(ui.painter()));
+        let out = ctx.run_frame(egui::RawInput::default(), |ui| paint(ui.painter()));
         out.shapes.into_iter().map(|c| c.shape).collect()
     }
 
@@ -3780,7 +3789,7 @@ mod tests {
 
     fn painted(paint: impl Fn(&egui::Painter)) -> Vec<egui::Shape> {
         let ctx = egui::Context::default();
-        let out = ctx.run_ui(egui::RawInput::default(), |ui| paint(ui.painter()));
+        let out = ctx.run_frame(egui::RawInput::default(), |ui| paint(ui.painter()));
         out.shapes.into_iter().map(|c| c.shape).collect()
     }
 
@@ -3987,7 +3996,7 @@ mod tests {
                 let mut out = None;
                 for _ in 0..2 {
                     let shapes = ctx
-                        .run_ui(egui::RawInput::default(), |ui| {
+                        .run_frame(egui::RawInput::default(), |ui| {
                             square(
                                 ui.painter(),
                                 Pos2::new(32.3, 13.7),

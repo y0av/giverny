@@ -586,6 +586,7 @@ impl TabView {
             let cursor_pos = Pos2::new(rect.min.x, rect.min.y);
             ui.ctx().output_mut(|o| {
                 o.ime = Some(egui::output::IMEOutput {
+                    purpose: egui::IMEPurpose::Terminal,
                     rect: Rect::from_min_size(cursor_pos, Vec2::new(cw_pt, ch_pt)),
                     cursor_rect: Rect::from_min_size(cursor_pos, Vec2::new(1.0, ch_pt)),
                     should_interrupt_composition: false,

@@ -81,7 +81,7 @@ pub fn dividers(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
             Axis::Row => area.expand2(Vec2::new(GRAB, 0.0)),
             Axis::Column => area.expand2(Vec2::new(0.0, GRAB)),
         };
-        let id = ui.id().with(("pane-divider", gid.0, &d.path));
+        let id = ui.scope_id().with(("pane-divider", gid.0, &d.path));
         let resp = ui.interact(grab, id, Sense::click_and_drag());
         let icon = match d.axis {
             Axis::Row => CursorIcon::ResizeHorizontal,
@@ -140,7 +140,7 @@ pub fn header(
 
     let resp = ui.interact(
         rect,
-        ui.id().with(("pane-header", tab.0)),
+        ui.scope_id().with(("pane-header", tab.0)),
         Sense::click_and_drag(),
     );
     let p = ui.painter_at(rect);
@@ -180,7 +180,7 @@ pub fn header(
     );
     let close = ui.interact(
         close_rect,
-        ui.id().with(("pane-close", tab.0)),
+        ui.scope_id().with(("pane-close", tab.0)),
         Sense::click(),
     );
     p.text(
@@ -220,12 +220,12 @@ pub fn header(
 /// ([`take_drag`]), since a header only borrows the app.
 fn app_drag(ui: &egui::Ui, tab: TabId) {
     ui.ctx()
-        .data_mut(|d| d.insert_temp(egui::Id::new("pane-drag-start"), Some(tab.0)));
+        .data_mut(|d| d.insert_temp(egui::Id::unique("pane-drag-start"), Some(tab.0)));
 }
 
 /// A header drag that started this frame, if one did.
 pub fn take_drag(ctx: &egui::Context) -> Option<TabId> {
-    ctx.data_mut(|d| d.remove_temp::<Option<u64>>(egui::Id::new("pane-drag-start")))
+    ctx.data_mut(|d| d.remove_temp::<Option<u64>>(egui::Id::unique("pane-drag-start")))
         .flatten()
         .map(TabId)
 }
@@ -315,7 +315,7 @@ pub fn drop_zone(body: Rect, pointer: Pos2, swap: bool) -> Zone {
 pub fn paint_drop(ui: &egui::Ui, half: Rect, accent: Color32) {
     let p = ui.ctx().layer_painter(egui::LayerId::new(
         egui::Order::Foreground,
-        egui::Id::new("pane-drop"),
+        egui::Id::unique("pane-drop"),
     ));
     p.rect_filled(half.shrink(2.0), 4.0, accent.gamma_multiply(0.18));
     p.rect_stroke(

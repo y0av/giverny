@@ -342,7 +342,11 @@ pub fn cover(
     let screen = Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.max.y - BAR_H));
     let bar_rect = Rect::from_min_max(egui::pos2(rect.min.x, screen.max.y), rect.max);
     // Over the terminal: it takes no click while covered.
-    ui.interact(rect, ui.id().with("park-cover"), Sense::click_and_drag());
+    ui.interact(
+        rect,
+        ui.scope_id().with("park-cover"),
+        Sense::click_and_drag(),
+    );
     show_in(ui, screen, bar_rect, shared, chrome, view, Bar::Resuming);
 }
 

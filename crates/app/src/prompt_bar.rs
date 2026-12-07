@@ -332,7 +332,7 @@ pub fn text_size(terminal: f32, row: f32) -> f32 {
 }
 
 fn open_id(tab: TabId) -> egui::Id {
-    egui::Id::new(("giverny-prompt-bar", tab.0))
+    egui::Id::unique(("giverny-prompt-bar", tab.0))
 }
 
 /// The layer the closed bar is drawn in, over the grid. The wheel goes
@@ -534,6 +534,7 @@ pub fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_frame::RunFrame;
 
     #[test]
     fn a_prompt_becomes_one_line() {
@@ -901,7 +902,7 @@ mod tests {
         )
         .expect("a monospace font")
         .install_ui_fonts(&ctx);
-        let _ = ctx.run_ui(Default::default(), |_| {});
+        let _ = ctx.run_frame(Default::default(), |_| {});
         ctx
     }
 

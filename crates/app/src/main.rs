@@ -19,6 +19,8 @@ mod rail;
 mod settings_ui;
 mod splash;
 mod taskbar;
+#[cfg(test)]
+mod test_frame;
 mod titlebar;
 mod translucency;
 mod update;
@@ -369,6 +371,7 @@ fn wgpu_adapter(backends: Option<eframe::wgpu::Backends>) -> Option<eframe::wgpu
         power_preference: setup.power_preference,
         compatible_surface: None,
         force_fallback_adapter: false,
+        ..Default::default()
     };
     pollster::block_on(instance.request_adapter(&options))
         .ok()
@@ -3361,7 +3364,7 @@ impl App {
             i.raw
                 .dropped_files
                 .iter()
-                .filter_map(|f| f.path.clone())
+                .map(|f| f.path().to_path_buf())
                 .collect()
         });
         self.deliver_drop(ctx, paths, None);
@@ -3509,7 +3512,7 @@ impl App {
         let Some(name) = name else { return };
         let painter = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Tooltip,
-            egui::Id::new("drag-chip"),
+            egui::Id::unique("drag-chip"),
         ));
         let text = rail::fit(&name, 32);
         let galley = painter.layout_no_wrap(text, egui::FontId::monospace(11.5), self.chrome.fg);
@@ -3683,7 +3686,7 @@ impl App {
         if !maximized && size.x > 0.0 && size.y > 0.0 {
             self.layout.window = Some([size.x, size.y]);
         }
-        if let Some(rail) = egui::PanelState::load(ctx, egui::Id::new("rail")) {
+        if let Some(rail) = egui::PanelState::load(ctx, egui::Id::unique("rail")) {
             self.layout.rail_width = Some(rail.size().x);
         }
         // Ctrl+± is egui's own zoom; read it back rather than intercepting
@@ -4625,7 +4628,7 @@ impl App {
                 i.raw
                     .dropped_files
                     .iter()
-                    .filter_map(|f| f.path.clone())
+                    .map(|f| f.path().to_path_buf())
                     .collect()
             });
             self.deliver_drop(&ctx, paths, None);
@@ -4846,8 +4849,8 @@ impl App {
     /// along, and salted with the window in the others so each keeps its own.
     fn panel_id(&self, name: &'static str) -> egui::Id {
         match self.current_window {
-            None => egui::Id::new(name),
-            Some(k) => egui::Id::new((name, self.windows[k].key)),
+            None => egui::Id::unique(name),
+            Some(k) => egui::Id::unique((name, self.windows[k].key)),
         }
     }
 
@@ -4919,11 +4922,11 @@ impl App {
             // every resize.
             if !ctx.memory(|m| {
                 m.data
-                    .get_temp::<bool>(egui::Id::new(("opened", vid)))
+                    .get_temp::<bool>(egui::Id::unique(("opened", vid)))
                     .unwrap_or(false)
             }) {
                 builder = builder.with_inner_size(size);
-                ctx.memory_mut(|m| m.data.insert_temp(egui::Id::new(("opened", vid)), true));
+                ctx.memory_mut(|m| m.data.insert_temp(egui::Id::unique(("opened", vid)), true));
             }
             if self.see_through {
                 builder = builder.with_transparent(true);
@@ -5993,6 +5996,7 @@ fn fresh_nonce(salt: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_frame::RunFrame;
 
     /// A bare word the binary does not know is a command, and is refused;
     /// flags and anything that reads as a path still open the window.
@@ -6087,7 +6091,7 @@ mod tests {
                 ..Default::default()
             };
             let mut lost = false;
-            let _ = ctx.run_ui(input, |ui| {
+            let _ = ctx.run_frame(input, |ui| {
                 let _ = ui.button("row");
                 if with_field {
                     ui.add(egui::TextEdit::singleline(text)).request_focus();
@@ -6123,7 +6127,7 @@ mod tests {
         assert!(!frame(vec![], true, &mut text));
         assert!(ctx.text_edit_focused());
         // An overlay reading its own keys: left alone.
-        assert!(!terminal_lost_keys(&ctx, egui::Id::new("term"), true));
+        assert!(!terminal_lost_keys(&ctx, egui::Id::unique("term"), true));
     }
 
     #[test]
@@ -6182,7 +6186,8 @@ mod tests {
             backend: eframe::wgpu::Backend::Vulkan,
             subgroup_min_size: 8,
             subgroup_max_size: 8,
-            transient_saves_memory: false,
+            transient_saves_memory: Some(false),
+            limit_bucket: None,
         };
         assert_eq!(renderer_for(None), eframe::Renderer::Glow);
         assert_eq!(

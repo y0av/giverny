@@ -35,7 +35,7 @@ Windows:
 irm https://github.com/y0av/giverny/releases/latest/download/install.ps1 | iex
 ```
 
-From source (Rust 1.90+):
+From source (Rust 1.95+):
 
 ```sh
 git clone https://github.com/y0av/giverny && cd giverny

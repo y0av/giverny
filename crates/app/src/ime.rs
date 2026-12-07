@@ -15,6 +15,10 @@
 //! is dropped before egui sees it, which ends the loop after one round trip.
 //! One that ends a composition is kept: a text field showing pre-edit text
 //! needs it to clear.
+//!
+//! egui-winit 0.38 sends the cursor area only when it moves, which ends the
+//! loop at its source. This stays as the second guard: an echo that still
+//! arrives costs no frame.
 
 /// Remove the empty pre-edits that arrive while nothing is being composed.
 /// `composing` carries whether the last pre-edit had text, from one pass to

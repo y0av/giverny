@@ -15,6 +15,7 @@ mod panes;
 mod park;
 mod paste_image;
 mod prompt_bar;
+mod prompt_copy;
 mod rail;
 mod settings_ui;
 mod splash;
@@ -1079,6 +1080,8 @@ pub struct TabRuntime {
     pub view: TabView,
     /// Which prompt the bar over the terminal pins, kept between frames.
     pub prompt_bar: prompt_bar::Owner,
+    /// The prompts in view with a copy button, kept between frames.
+    pub prompt_copy: prompt_copy::Cache,
 }
 
 /// Rail width limits: narrow enough to be a strip, wide enough for long
@@ -2682,10 +2685,12 @@ impl App {
                     session: None,
                     view: TabView::default(),
                     prompt_bar: prompt_bar::Owner::default(),
+                    prompt_copy: prompt_copy::Cache::default(),
                 });
                 entry.session = Some(session);
                 // A new session counts its changes from nothing again.
                 entry.prompt_bar = prompt_bar::Owner::default();
+                entry.prompt_copy = prompt_copy::Cache::default();
                 // Startup rc files may `cd` away from the spawn dir; verify
                 // and correct once the shell has settled. Not across the WSL
                 // boundary: what Windows can see of `wsl.exe` is its own
@@ -4513,9 +4518,12 @@ impl App {
 
         if let Some(rt) = self.rt.get_mut(&tab) {
             if let Some(session) = &mut rt.session {
-                // The wheel over the closed prompt bar scrolls the
-                // terminal under it.
-                rt.view.wheel_through([prompt_bar::layer(tab)]);
+                // The wheel over the closed prompt bar, and over the
+                // prompts' copy buttons, scrolls the terminal under them.
+                rt.view.wheel_through(
+                    std::iter::once(prompt_bar::layer(tab))
+                        .chain(prompt_copy::layers(tab, rt.prompt_copy.last())),
+                );
                 rt.view.owns_keys = focused;
                 let response = rt.view.show(ui, &mut self.shared, session);
                 // Coming back from parked: the preview stays over the
@@ -4597,6 +4605,47 @@ impl App {
                         }
                     }
                     None => prompt_bar::hide(ctx, tab),
+                }
+                // A copy button at the end of each prompt sent in view,
+                // below the bar's row while it is up.
+                let agent = if self.claude.state_of(tab) != claude_watch::ClaudeState::None {
+                    Some((
+                        prompt_copy::Agent::Claude,
+                        self.claude.prompts_of(tab).unwrap_or(&[]),
+                    ))
+                } else {
+                    self.codex
+                        .prompts_of(tab)
+                        .map(|history| (prompt_copy::Agent::Codex, history))
+                };
+                match agent.filter(|_| !covering) {
+                    Some((agent, history)) => {
+                        let from = usize::from(pinned.is_some());
+                        let found =
+                            rt.prompt_copy
+                                .get(session.content_seq(), agent, history, from, || {
+                                    session.viewport_rows()
+                                });
+                        let size = session.size();
+                        let ppp = ctx.pixels_per_point();
+                        let cell = egui::vec2(
+                            f32::from(size.cell_width) / ppp,
+                            f32::from(size.cell_height) / ppp,
+                        );
+                        if prompt_copy::show(
+                            ctx,
+                            &self.chrome,
+                            response.rect,
+                            size.cols,
+                            cell,
+                            tab,
+                            found,
+                            history,
+                        ) {
+                            self.focus_terminal = true;
+                        }
+                    }
+                    None => rt.prompt_copy.clear(),
                 }
             } else {
                 ui.centered_and_justified(|ui| {

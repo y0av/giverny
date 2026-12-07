@@ -191,7 +191,7 @@ fn first_line_start(prompt: &str, max: usize) -> Vec<char> {
 /// be the prompt's start, and at least [`MATCH_MIN`] of it (or all of a
 /// shorter prompt). Past [`MATCH_CHARS`] the two may part: what a terminal
 /// does to wide characters or tabs is not this check's business.
-fn agreement(prompt: &str, got: &[char]) -> Option<usize> {
+pub(crate) fn agreement(prompt: &str, got: &[char]) -> Option<usize> {
     // One more than the row, to tell a prompt that ends with the row from
     // one that goes on past it: no more of it can ever match.
     let want = first_line_start(prompt, got.len() + 1);

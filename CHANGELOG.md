@@ -24,6 +24,12 @@
   opacity. The blur is the desktop's: KDE Plasma (Wayland and X11), macOS,
   and Wayland desktops with the standard background-effect protocol do it;
   GNOME and Windows ignore the setting. It changes live, in every window.
+- **Copy a prompt you sent.** Each prompt in a Claude Code or Codex
+  conversation on screen gets a small copy button at the right end of its
+  first row. It copies the prompt as you sent it, with a paste the agent
+  shows as `[Pasted text #1 +40 lines]` in full and your own line breaks,
+  not the screen's wrapping. When Giverny cannot tell which prompt a row
+  is, the button copies what the screen shows, and says so.
 - **Settings has its own row at the foot of the rail.** The way in was a
   small gear in the accounts heading, easy to miss and easy to read as the
   accounts' own settings. `Ctrl+,` still opens it.

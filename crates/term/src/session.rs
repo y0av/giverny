@@ -161,6 +161,11 @@ impl TermSession {
         self.notifier.notify(bytes.into());
     }
 
+    /// Whether a fullscreen program has the alt screen up.
+    pub fn alt_screen(&self) -> bool {
+        self.mode().contains(TermMode::ALT_SCREEN)
+    }
+
     /// Current terminal mode (brief lock).
     pub fn mode(&self) -> TermMode {
         *self.term.lock().mode()
@@ -293,6 +298,19 @@ impl TermSession {
         }
         out.push_str("\x1b[0m");
         Some(out)
+    }
+
+    /// The screen as the program drew it, for a parked tab's preview: the
+    /// live screen whichever buffer is up, alt screen included (a fullscreen
+    /// Claude or Codex draws there, and that is exactly what the preview has
+    /// to show), the scroll position ignored. One row per line, styles as
+    /// SGR, trailing blanks and blank rows at the bottom dropped. Rows are not
+    /// joined across soft wraps: the preview replays them without autowrap
+    /// (see [`crate::frozen`]), cut at its own width. `None` when the screen
+    /// is empty.
+    pub fn screen_ansi(&self) -> Option<String> {
+        let term = self.term.lock();
+        screen_ansi(term.grid())
     }
 
     /// One visible row as text (0 = top of the viewport).
@@ -453,6 +471,61 @@ fn char_at(grid: &Grid, line: alacritty_terminal::index::Line, col: usize) -> Op
         .flags
         .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER))
     .then_some(cell.c)
+}
+
+/// A cell that shows nothing: a space on the default background with no
+/// line drawn through or under it.
+fn blank_cell(cell: &alacritty_terminal::term::cell::Cell) -> bool {
+    use alacritty_terminal::term::cell::Flags;
+    use alacritty_terminal::vte::ansi::{Color, NamedColor};
+    cell.c == ' '
+        && cell.bg == Color::Named(NamedColor::Background)
+        && !cell
+            .flags
+            .intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT | Flags::INVERSE)
+}
+
+/// [`TermSession::screen_ansi`] over a grid: the live screen, with the size
+/// it was drawn at as a header line (see [`crate::frozen::Saved::parse`]).
+fn screen_ansi(grid: &Grid) -> Option<String> {
+    use alacritty_terminal::grid::Dimensions;
+    use alacritty_terminal::index::{Column, Line, Point};
+    use alacritty_terminal::term::cell::Flags;
+
+    let cols = grid.columns();
+    let rows = grid.screen_lines();
+    let row_end = |line: Line| {
+        (0..cols)
+            .rev()
+            .find(|&c| !blank_cell(&grid[Point::new(line, Column(c))]))
+            .map_or(0, |c| c + 1)
+    };
+    let last = (0..rows as i32).rev().find(|&l| row_end(Line(l)) > 0)?;
+    let mut out = String::with_capacity(cols * rows * 2);
+    out.push_str(&crate::frozen::header(cols as u16, rows as u16));
+    for l in 0..=last {
+        let line = Line(l);
+        let mut style = SgrTracker::default();
+        for c in 0..row_end(line) {
+            let cell = &grid[Point::new(line, Column(c))];
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            style.emit_diff(&mut out, cell.fg, cell.bg, cell.flags);
+            out.push(cell.c);
+            if let Some(extra) = cell.zerowidth() {
+                out.extend(extra.iter());
+            }
+        }
+        out.push_str("\x1b[0m");
+        if l < last {
+            out.push_str("\r\n");
+        }
+    }
+    Some(out)
 }
 
 /// A row's text as it reads, into `out`.
@@ -771,6 +844,30 @@ mod tests {
         let mut parser: Processor = Processor::new();
         parser.advance(&mut term, bytes);
         term
+    }
+
+    #[test]
+    fn the_saved_screen_is_the_alt_screen_when_a_program_draws_there() {
+        // A shell line, then a fullscreen program on the alt screen: the
+        // preview is what the program shows, colors kept, the shell line
+        // under it gone.
+        let t = term(
+            20,
+            4,
+            b"$ claude\r\n\x1b[?1049h\x1b[H\x1b[31mred\x1b[0m line\r\n\xe2\x9d\xaf draft",
+        );
+        let text = screen_ansi(t.grid()).unwrap();
+        let saved = crate::frozen::Saved::parse(&text).unwrap();
+        assert_eq!((saved.cols, saved.rows), (20, 4));
+        assert!(saved.body.contains("\x1b[0;31;49mred"), "{:?}", saved.body);
+        assert!(!saved.body.contains("claude"));
+        let replayed = term(20, 4, saved.body.as_bytes());
+        assert_eq!(&texts(&replayed)[..2], ["red line", "\u{276f} draft"]);
+    }
+
+    #[test]
+    fn a_blank_screen_saves_nothing() {
+        assert_eq!(screen_ansi(term(10, 3, b"").grid()), None);
     }
 
     fn texts(term: &Term<VoidListener>) -> Vec<String> {

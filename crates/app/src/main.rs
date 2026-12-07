@@ -11,6 +11,7 @@ mod keymap;
 mod oom;
 mod overlays;
 mod panes;
+mod park;
 mod paste_image;
 mod prompt_bar;
 mod rail;
@@ -925,6 +926,12 @@ pub enum Action {
     StartRename(RenameTarget),
     CommitRename(RenameTarget, Option<String>),
     Respawn(TabId),
+    /// Start a parked tab's conversation again.
+    Resume(TabId),
+    /// Park a tab: close its terminal, keep its conversation and last screen.
+    Park(TabId),
+    /// Park every agent tab that is idle and not on screen.
+    ParkIdle,
     DeleteCategory(CategoryId),
     SetCategoryColor(CategoryId, usize),
     MoveTab(TabId, CategoryId),
@@ -1097,9 +1104,13 @@ const SNAPSHOT_ROWS: usize = 4000;
 const SNAPSHOT_MAX_AGE: Duration = Duration::from_secs(60);
 
 /// What was last written for a tab, so an unchanged screen costs no write.
+#[derive(Clone, Copy)]
 struct Snapshot {
     at: Instant,
+    /// Of the scrollback written.
     hash: u64,
+    /// Of the screen written, for an agent tab's parked preview.
+    screen: u64,
     revision: u64,
 }
 
@@ -1302,6 +1313,11 @@ pub struct App {
     capture: Option<capture::Capture>,
     /// Last scrollback written per live tab.
     snapshots: HashMap<TabId, Snapshot>,
+    /// Parked agent tabs: their previews, and parking's own bookkeeping.
+    park: park::Park,
+    /// Whether each live agent tab's agent was at rest at the last sweep: a
+    /// change to at rest is a turn ending.
+    park_rest: HashMap<TabId, bool>,
     /// Whether this process is on its way out on purpose, which is the
     /// difference between a clean shutdown and a crash in the state file.
     closing: bool,
@@ -1839,6 +1855,8 @@ impl App {
             keys_overlay: None,
             capture: capture::Capture::from_env(),
             snapshots: HashMap::new(),
+            park: park::Park::default(),
+            park_rest: HashMap::new(),
             closing: false,
             terminating: Arc::new(AtomicBool::new(false)),
             layout,
@@ -1881,10 +1899,12 @@ impl App {
         id
     }
 
-    /// Write one tab's scrollback, skipping the write when the screen has not
-    /// changed since the last one — an idle tab would otherwise cost an fsync
-    /// a minute for a file already holding exactly those bytes.
+    /// Write one tab's scrollback, and for an agent tab the screen it shows
+    /// when parked, skipping the write when the screen has not changed since
+    /// the last one: an idle tab would otherwise cost an fsync a minute for a
+    /// file already holding exactly those bytes.
     fn snapshot_tab(&mut self, id: TabId) {
+        let agent = self.agent_tab(id);
         let Some(session) = self.rt.get(&id).and_then(|rt| rt.session.as_ref()) else {
             return;
         };
@@ -1897,22 +1917,48 @@ impl App {
             saved.at = Instant::now();
             return;
         }
-        let dump = session.snapshot_ansi(SNAPSHOT_ROWS);
+        // The screen as drawn, alt screen and all: a fullscreen Claude or
+        // Codex is what a parked tab shows.
+        let screen = if agent { session.screen_ansi() } else { None };
         // `None` means the alt screen is up: vim or a full-screen Claude owns
         // the terminal, and what it draws is not what the tab should come back
         // as. Keep whatever was saved before it took over.
-        let Some(dump) = dump else { return };
-        let hash = hash_of(&dump);
-        let at = Instant::now();
-        if self.snapshots.get(&id).is_some_and(|s| s.hash == hash) {
-            self.snapshots.insert(id, Snapshot { at, hash, revision });
-            return;
-        }
-        match state::save_snapshot(&self.paths, id, &dump) {
-            Ok(()) => {
-                self.snapshots.insert(id, Snapshot { at, hash, revision });
+        let dump = session.snapshot_ansi(SNAPSHOT_ROWS);
+        let prev = self.snapshots.get(&id).copied();
+        let mut next = Snapshot {
+            at: Instant::now(),
+            hash: prev.map_or(0, |p| p.hash),
+            screen: prev.map_or(0, |p| p.screen),
+            revision,
+        };
+        let mut saved = true;
+        if let Some(screen) = screen {
+            let hash = hash_of(&screen);
+            if next.screen != hash {
+                match state::save_screen(&self.paths, id, &screen) {
+                    Ok(()) => next.screen = hash,
+                    Err(err) => {
+                        tracing::error!("screen save failed for {id:?}: {err:#}");
+                        saved = false;
+                    }
+                }
             }
-            Err(err) => tracing::error!("snapshot save failed for {id:?}: {err:#}"),
+        }
+        if let Some(dump) = dump {
+            let hash = hash_of(&dump);
+            if next.hash != hash {
+                match state::save_snapshot(&self.paths, id, &dump) {
+                    Ok(()) => next.hash = hash,
+                    Err(err) => {
+                        tracing::error!("snapshot save failed for {id:?}: {err:#}");
+                        saved = false;
+                    }
+                }
+            }
+        }
+        // A failed write is tried again on the next sweep, changed or not.
+        if saved {
+            self.snapshots.insert(id, next);
         }
     }
 
@@ -2112,6 +2158,7 @@ impl App {
                 }
                 state::remove_snapshot(&self.paths, id);
                 self.snapshots.remove(&id);
+                self.park.forget(id);
                 self.focus_terminal = true;
             }
             Action::Select(id) => {
@@ -2193,6 +2240,28 @@ impl App {
                 self.spawn_session(ctx, id, None);
                 self.queue_resume(id, ctx);
                 self.focus_terminal = true;
+            }
+            Action::Resume(id) => {
+                self.resume_parked(ctx, id, true);
+                self.focus_terminal = true;
+            }
+            Action::Park(id) => {
+                if let Err(why) = self.park_tab(ctx, id) {
+                    tracing::info!("tab {id:?}: not parked: {}", why.why());
+                }
+            }
+            Action::ParkIdle => {
+                let ids: Vec<TabId> = self
+                    .rt
+                    .keys()
+                    .copied()
+                    .filter(|&id| !self.on_screen(id))
+                    .collect();
+                let parked = ids
+                    .into_iter()
+                    .filter(|&id| self.park_tab(ctx, id).is_ok())
+                    .count();
+                tracing::info!("parked {parked} idle tab(s)");
             }
             Action::InstallHooks => match self.claude.install_hooks() {
                 Ok(n) => tracing::info!("hooks installed into {n} profile(s)"),
@@ -3548,7 +3617,8 @@ impl App {
             let Some(command) = codex_watch::resume_command(&target, &sid, &cwd, shell) else {
                 continue;
             };
-            let automatic = self.cfg.codex.restore == config::RestoreClaude::Auto;
+            let automatic = self.cfg.codex.restore == config::RestoreClaude::Auto
+                || self.park.confirmed.remove(&id);
             if automatic {
                 tracing::info!("tab {id:?}: resuming codex session {sid}");
                 self.pending_inject.push((
@@ -3775,6 +3845,7 @@ impl App {
         }
         self.last_info_refresh = Instant::now();
         self.snapshot_stalest_tab();
+        self.sweep_parking(ctx);
         if let Some(rx) = &self.update_rx {
             while let Ok(found) = rx.try_recv() {
                 // A dismissed banner stays dismissed until a *newer* version
@@ -3873,27 +3944,204 @@ impl App {
         ));
     }
 
-    /// Queue the auto-resume command for a freshly restored tab.
-    fn queue_resume(&mut self, id: TabId, ctx: &egui::Context) {
+    /// Queue the auto-resume command for a freshly restored tab. False when
+    /// there is nothing to resume: no conversation recorded, or none left on
+    /// disk to come back to.
+    fn queue_resume(&mut self, id: TabId, ctx: &egui::Context) -> bool {
         if let Some(session) = self.ws.tab(id).and_then(|t| t.agent_session.clone())
             && session.provider == giverny_core::agent::AgentKind::Codex
         {
             if self.cfg.codex.enabled && self.cfg.codex.restore != config::RestoreClaude::Off {
                 tracing::debug!("tab {id:?}: inspecting saved Codex conversation for restore");
                 self.codex.inspect_restore(id, &session, ctx);
+                return true;
             }
-            return;
+            return false;
         }
         let Some(sid) = self.session_to_resume(id) else {
-            return;
+            return false;
         };
-        if let Some(cmd) = self.resume_command(&sid, id) {
-            tracing::info!("tab {id:?}: resuming claude session {sid}");
-            self.pending_inject.push((
-                Instant::now() + Duration::from_millis(1300),
-                id,
-                Inject::Raw(cmd),
-            ));
+        let Some(cmd) = self.resume_command(&sid, id) else {
+            return false;
+        };
+        tracing::info!("tab {id:?}: resuming claude session {sid}");
+        self.pending_inject.push((
+            Instant::now() + Duration::from_millis(1300),
+            id,
+            Inject::Raw(cmd),
+        ));
+        true
+    }
+
+    /// Whether `id` holds an agent conversation: one Claude or Codex was
+    /// seen running in it, which is what its parked preview is saved for.
+    fn agent_tab(&self, id: TabId) -> bool {
+        self.ws
+            .tab(id)
+            .is_some_and(|t| t.claude_session.is_some() || t.agent_session.is_some())
+    }
+
+    /// The agent a tab with nothing running would resume, by name: what
+    /// makes it a parked tab, shown as its last screen rather than started
+    /// as a shell. `None` for a plain shell tab, a live one, one whose shell
+    /// exited, and every tab when resuming is off.
+    fn parked_agent(&self, id: TabId) -> Option<&'static str> {
+        if self.rt.contains_key(&id) || self.cfg.behavior.resume == config::Resume::Off {
+            return None;
+        }
+        let tab = self.ws.tab(id)?;
+        if tab.exited {
+            return None;
+        }
+        if let Some(session) = &tab.agent_session
+            && session.provider == giverny_core::agent::AgentKind::Codex
+        {
+            return (self.cfg.codex.enabled
+                && self.cfg.codex.restore != config::RestoreClaude::Off)
+                .then_some("Codex");
+        }
+        let claude = tab.claude_session.is_some()
+            || tab
+                .foreground
+                .as_deref()
+                .and_then(giverny_core::procs::resume_session_of)
+                .is_some();
+        claude.then_some("Claude")
+    }
+
+    /// Whether `id` can be parked now, or why not.
+    pub fn park_check(&self, id: TabId) -> Result<(), park::Blocked> {
+        if !self.agent_tab(id) {
+            return Err(park::Blocked::NoAgent);
+        }
+        let live = self.rt.get(&id).is_some_and(|rt| rt.session.is_some())
+            && self.ws.tab(id).is_some_and(|t| !t.exited);
+        if !live {
+            return Err(park::Blocked::NotLive);
+        }
+        let background = self
+            .claude
+            .tabs
+            .get(&id)
+            .is_some_and(|c| c.working_in_background());
+        park::parkable(self.agent_state(id), background)
+    }
+
+    /// Whether `id` is drawn in any window.
+    fn on_screen(&self, id: TabId) -> bool {
+        self.ws.visible().contains(&id) || self.shown_elsewhere(id).is_some()
+    }
+
+    /// Park `id`: save its screen and scrollback as they are, then close its
+    /// terminal, agent and shell with it. The conversation stays on disk and
+    /// the tab's record of it stays put, for [`Self::resume_parked`].
+    fn park_tab(&mut self, ctx: &egui::Context, id: TabId) -> Result<(), park::Blocked> {
+        self.park_check(id)?;
+        // A last look, whatever the sweep saved before.
+        self.snapshots.remove(&id);
+        self.snapshot_tab(id);
+        let Some(rt) = self.rt.remove(&id) else {
+            return Err(park::Blocked::NotLive);
+        };
+        self.park.parked(id, Instant::now());
+        match state::load_screen(&self.paths, id) {
+            Some(text) => self.park.set_view(id, &text),
+            None => self.park.forget_view(id),
+        }
+        prompt_bar::hide(ctx, id);
+        self.osc_running.remove(&id);
+        self.fg_running.remove(&id);
+        self.finish_input.remove(&id);
+        self.snapshots.remove(&id);
+        self.pending_inject.retain(|(_, tab, _)| *tab != id);
+        if let Some(session) = rt.session {
+            // As a close does: off the UI thread. The shell and the agent in
+            // it get the hangup a quit sends them, and write what they write
+            // on it, conversation included.
+            std::thread::spawn(move || {
+                session.shutdown_within(Duration::from_secs(10));
+            });
+        }
+        tracing::info!("tab {id:?}: parked");
+        self.state_dirty = true;
+        Ok(())
+    }
+
+    /// Start a parked tab again: its shell, with its scrollback, and the
+    /// agent resuming its conversation in it. The preview stays over the
+    /// terminal until the agent has drawn.
+    fn resume_parked(&mut self, ctx: &egui::Context, id: TabId, clicked: bool) {
+        if self.rt.contains_key(&id) {
+            return;
+        }
+        let preseed = state::load_snapshot(&self.paths, id)
+            .map(|dump| format!("{dump}\x1b[0m\x1b[2m── restored ──\x1b[0m\r\n\r\n"));
+        self.park.start_resuming(id, Instant::now());
+        // A click is the go-ahead `codex.restore = "prompt"` would ask for.
+        let codex = self
+            .ws
+            .tab(id)
+            .and_then(|t| t.agent_session.as_ref())
+            .is_some_and(|s| s.provider == giverny_core::agent::AgentKind::Codex);
+        if clicked && codex {
+            self.park.confirmed.insert(id);
+        }
+        self.spawn_session(ctx, id, preseed);
+        if self.queue_resume(id, ctx) {
+            tracing::info!("tab {id:?}: resuming from parked");
+        } else {
+            // Nothing will draw over the shell: show it now.
+            self.park.stop_resuming(id);
+            self.park.confirmed.remove(&id);
+        }
+    }
+
+    /// Once a sweep: watch live agent tabs for idleness, and with
+    /// `behavior.park_after_minutes` set, park one that has been idle that
+    /// long out of sight. One a sweep, so a window back after a night does
+    /// not close twenty terminals in one frame.
+    fn sweep_parking(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let live: Vec<TabId> = self.rt.keys().copied().collect();
+        for &id in &live {
+            if !self.agent_tab(id) {
+                continue;
+            }
+            let Some(session) = self.rt.get(&id).and_then(|rt| rt.session.as_ref()) else {
+                continue;
+            };
+            let input = session.input_seq();
+            self.park.observe(id, session.content_seq(), input, now);
+            let at_rest = matches!(
+                self.agent_state(id),
+                giverny_core::agent::AgentState::Idle | giverny_core::agent::AgentState::DoneUnseen
+            );
+            let was = self.park_rest.insert(id, at_rest);
+            if at_rest && was != Some(true) {
+                self.park.turn_ended(id, input, now);
+            }
+        }
+        let rt = &self.rt;
+        let ws = &self.ws;
+        self.park.retain(|t| ws.tab(t).is_some());
+        self.park_rest.retain(|t, _| rt.contains_key(t));
+        let minutes = self.cfg.behavior.park_after_minutes;
+        if minutes == 0 {
+            return;
+        }
+        let after = Duration::from_secs(u64::from(minutes) * 60);
+        let due = live.into_iter().find(|&id| {
+            !self.on_screen(id)
+                && self.park.idle_for(id, after, now)
+                && self.park_check(id).is_ok()
+                && self
+                    .ws
+                    .tab(id)
+                    .is_none_or(|t| park::survives_resume(t.foreground.as_deref()))
+        });
+        if let Some(id) = due {
+            tracing::info!("tab {id:?}: idle {minutes} min out of sight, parking");
+            let _ = self.park_tab(ctx, id);
         }
     }
 
@@ -4189,11 +4437,39 @@ impl App {
             });
         }
 
+        let walking = self.walking();
+        let overlay = self.overlay_owner == self.current_window
+            && (self.palette.is_some()
+                || self.session_picker.is_some()
+                || self.keys_overlay.is_some()
+                || self.rename.is_some());
+
+        // A parked agent tab (every one, after a restart): the last screen
+        // its conversation drew and a button to resume it. With
+        // `behavior.resume = "focus"` it resumes as soon as it is shown, as
+        // every restored tab did before parking; not while a keyboard walk
+        // is held over it, as below.
+        if let Some(agent) = self.parked_agent(tab) {
+            if self.cfg.behavior.resume == config::Resume::Focus && !walking {
+                self.resume_parked(ctx, tab, false);
+            } else {
+                let paths = &self.paths;
+                let view = self.park.view(tab, || state::load_screen(paths, tab));
+                let bar = park::Bar::Parked {
+                    agent,
+                    focus_button: focused && !overlay && !walking,
+                };
+                if park::show(ui, &mut self.shared, &self.chrome, view, bar) {
+                    actions.push(Action::Resume(tab));
+                }
+                return grid_rect;
+            }
+        }
+
         // Lazy restore: a tab from a previous run spawns its shell on
         // first focus, pre-seeded with its saved scrollback. Not while a
         // keyboard walk is held over it: the walk may only be passing
         // through, and the tab it stops on starts when Ctrl comes up.
-        let walking = self.walking();
         if walk::starts_now(
             self.rt.contains_key(&tab),
             self.ws.tab(tab).is_some_and(|t| t.exited),
@@ -4202,9 +4478,11 @@ impl App {
             let preseed = state::load_snapshot(&self.paths, tab)
                 .map(|dump| format!("{dump}\x1b[0m\x1b[2m── restored ──\x1b[0m\r\n\r\n"));
             self.spawn_session(ctx, tab, preseed);
-            // The tab had a live Claude conversation — resume it; or a
-            // full-screen app worth starting again.
-            self.queue_resume(tab, ctx);
+            // A full-screen app worth starting again; with resuming off, a
+            // conversation it had is not resumed.
+            if self.cfg.behavior.resume != config::Resume::Off {
+                self.queue_resume(tab, ctx);
+            }
             self.queue_app_restore(tab);
         }
 
@@ -4215,6 +4493,19 @@ impl App {
                 rt.view.wheel_through([prompt_bar::layer(tab)]);
                 rt.view.owns_keys = focused;
                 let response = rt.view.show(ui, &mut self.shared, session);
+                // Coming back from parked: the preview stays over the
+                // terminal until the agent has drawn its own screen.
+                let covering =
+                    self.park
+                        .covering(tab, session.alt_screen(), exited, Instant::now());
+                if covering {
+                    let paths = &self.paths;
+                    let view = self.park.view(tab, || state::load_screen(paths, tab));
+                    park::cover(ui, response.rect, &mut self.shared, &self.chrome, view);
+                    if let Some(wait) = self.park.next_cover_change(Instant::now()) {
+                        ctx.request_repaint_after(wait);
+                    }
+                }
                 // A click into another terminal of the split moves the
                 // keyboard there. Until then it sits a shade back, so the
                 // one you type into is the brightest on screen.
@@ -4241,11 +4532,6 @@ impl App {
                 // bar, a settings input) or an overlay that reads keys
                 // of its own. Only when it has lost it, since each
                 // request interrupts IME input.
-                let overlay = self.overlay_owner == self.current_window
-                    && (self.palette.is_some()
-                        || self.session_picker.is_some()
-                        || self.keys_overlay.is_some()
-                        || self.rename.is_some());
                 if focused && (self.focus_terminal || terminal_lost_keys(ctx, response.id, overlay))
                 {
                     response.request_focus();
@@ -4253,20 +4539,23 @@ impl App {
                 }
                 // The prompt whose turn is in view, once its own row
                 // has scrolled out of sight.
-                let pinned = self.claude.prompts_of(tab).and_then(|history| {
-                    rt.prompt_bar
-                        .get(session.content_seq(), history, || {
-                            let rows = session.viewport_rows();
-                            prompt_bar::owner(history, &rows, |matches| {
-                                session.find_above(
-                                    prompt_bar::SEARCH_ABOVE,
-                                    &prompt_bar::PROMPT_MARKS,
-                                    |row, shaded| matches(row, shaded),
-                                )
+                let pinned = (!covering)
+                    .then_some(())
+                    .and(self.claude.prompts_of(tab))
+                    .and_then(|history| {
+                        rt.prompt_bar
+                            .get(session.content_seq(), history, || {
+                                let rows = session.viewport_rows();
+                                prompt_bar::owner(history, &rows, |matches| {
+                                    session.find_above(
+                                        prompt_bar::SEARCH_ABOVE,
+                                        &prompt_bar::PROMPT_MARKS,
+                                        |row, shaded| matches(row, shaded),
+                                    )
+                                })
                             })
-                        })
-                        .map(|i| history[i].as_str())
-                });
+                            .map(|i| history[i].as_str())
+                    });
                 match pinned {
                     Some(prompt) => {
                         let row = session.size().cell_height as f32 / ctx.pixels_per_point();
@@ -4941,6 +5230,17 @@ impl eframe::App for App {
                 continue;
             };
             let Some(tab) = self.ws.tab(id) else { continue };
+            match msg.hook_event() {
+                Some("SessionEnd")
+                    if self
+                        .park
+                        .end_is_quiet(id, self.rt.contains_key(&id), Instant::now()) =>
+                {
+                    continue;
+                }
+                Some("SessionStart") => self.park.agent_started(id, Instant::now()),
+                _ => {}
+            }
             let distro = msg.wsl_distro.clone().or_else(|| tab.wsl_distro.clone());
             let before = self.codex.state_of(id);
             if let Some(captured) = self.codex.handle(&msg, id, distro, shown.contains(&id))
@@ -4990,7 +5290,16 @@ impl eframe::App for App {
         self.come_forward(&ctx);
         self.watch_for_limits();
         self.note_unseen_turns();
+        let now = Instant::now();
         for (id, session, config_dir) in effects.captured {
+            // A parked tab's agent ending is the park, not the conversation:
+            // the tab keeps it, to resume.
+            if session.is_none() && self.park.end_is_quiet(id, self.rt.contains_key(&id), now) {
+                continue;
+            }
+            if session.is_some() {
+                self.park.agent_started(id, now);
+            }
             if let Some(tab) = self.ws.tab_mut(id) {
                 if session.is_some() {
                     tab.agent_session = None;

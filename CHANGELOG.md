@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **Parked tabs: idle conversations stop holding memory.** An idle Claude
+  Code or Codex holds a few hundred MB for as long as its tab is open. A
+  parked tab closes its agent, keeps the conversation, and shows the last
+  screen it drew, grayed, with a "resume session" button under it (Enter
+  works too). Right-click a tab to park it, or "park all idle" for every
+  tab at rest and out of sight. Every agent tab now starts parked after a
+  restart, so nothing runs until you open it. Parked tabs, and restored
+  shells not started yet, are gray in the rail.
+- **New settings: `behavior.resume` and `behavior.park_after_minutes`.**
+  `resume = "focus"` resumes a parked tab as soon as you open it, as
+  restored tabs did before; `"off"` never resumes and starts a plain shell.
+  `park_after_minutes` parks a tab idle that long out of sight, and is off
+  (0) by default. A tab is never parked by itself while its agent works,
+  waits on you, runs something in the background, has text typed since its
+  last turn, or was started with flags a resume would drop. They replace
+  `behavior.restore_claude`, which Giverny never read for Claude.
 - **Idle means idle again on KDE Plasma.** With an input method running, such
   as Plasma's on-screen keyboard, a focused Giverny window drew 60 frames a
   second and kept a CPU core busy while nothing on screen changed. Each

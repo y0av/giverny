@@ -369,6 +369,48 @@ fn braille(turns: f64) -> String {
     SPINNER[step % SPINNER.len()].to_string()
 }
 
+/// The tab menu's parking items: park this tab (or resume it, parked), and
+/// park every idle one out of sight. Nothing for a tab with no agent in it.
+fn park_items(app: &App, ui: &mut Ui, id: TabId, actions: &mut Vec<Action>) {
+    match app.park_check(id) {
+        Ok(()) => {
+            if ui
+                .button("park")
+                .on_hover_text("Close its agent to free the memory; the conversation resumes from its last screen.")
+                .clicked()
+            {
+                actions.push(Action::Park(id));
+                ui.close();
+            }
+        }
+        Err(crate::park::Blocked::NoAgent) => {}
+        Err(crate::park::Blocked::NotLive) => {
+            if app.parked_agent(id).is_some() && ui.button("resume session").clicked() {
+                actions.push(Action::Resume(id));
+                ui.close();
+            }
+        }
+        Err(why) => {
+            ui.add_enabled(false, egui::Button::new("park"))
+                .on_disabled_hover_text(format!("Not now: {}.", why.why()));
+        }
+    }
+    let idle = app
+        .rt
+        .keys()
+        .filter(|&&t| !app.on_screen(t) && app.park_check(t).is_ok())
+        .count();
+    if idle > 0
+        && ui
+            .button(format!("park all idle ({idle})"))
+            .on_hover_text("Park every Claude and Codex tab at rest and out of sight.")
+            .clicked()
+    {
+        actions.push(Action::ParkIdle);
+        ui.close();
+    }
+}
+
 // Chrome colours come from the active theme (see `chrome`), reached through
 // `app.chrome`. Only geometry is constant here.
 
@@ -1943,7 +1985,11 @@ fn tab_row(
         Align2::LEFT_CENTER,
         egui_line(&truncate_chars(&row.title, char_budget), None),
         FontId::monospace(12.5),
-        if row.active {
+        // Nothing running in it: a parked agent tab, or a restored shell not
+        // started yet. Gray, like its mark.
+        if !row.started && !row.exited {
+            dim
+        } else if row.active {
             fg
         } else {
             fg.gamma_multiply(0.8)
@@ -1997,6 +2043,7 @@ fn tab_row(
             actions.push(Action::OpenSessions(row.id));
             ui.close();
         }
+        park_items(app, ui, row.id, actions);
         ui.menu_button("move to", |ui| {
             for (id, name) in &app
                 .ws

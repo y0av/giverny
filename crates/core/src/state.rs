@@ -191,6 +191,15 @@ impl Paths {
             .join(format!("{}.ansi", tab.0))
     }
 
+    /// The screen a parked agent tab shows: the last one its program drew
+    /// (`giverny_term::frozen`).
+    pub fn screen_file(&self, tab: TabId) -> PathBuf {
+        self.base
+            .join("state")
+            .join("snapshots")
+            .join(format!("{}.screen", tab.0))
+    }
+
     /// Hook events spooled while the app is closed (drained at launch).
     pub fn hook_spool(&self) -> PathBuf {
         self.base.join("state").join("hook-spool.jsonl")
@@ -270,8 +279,27 @@ pub fn load_snapshot(paths: &Paths, tab: TabId) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Remove both of a tab's saved views: its scrollback and its screen.
 pub fn remove_snapshot(paths: &Paths, tab: TabId) {
     let _ = std::fs::remove_file(paths.snapshot_file(tab));
+    let _ = std::fs::remove_file(paths.screen_file(tab));
+}
+
+/// A screen is one terminal's worth of cells: anything bigger is not one.
+const SCREEN_READ_CAP: u64 = 4 * 1024 * 1024;
+
+pub fn save_screen(paths: &Paths, tab: TabId, text: &str) -> anyhow::Result<()> {
+    atomic_write(&paths.screen_file(tab), text.as_bytes())
+}
+
+pub fn load_screen(paths: &Paths, tab: TabId) -> Option<String> {
+    let path = paths.screen_file(tab);
+    if std::fs::metadata(&path).ok()?.len() > SCREEN_READ_CAP {
+        return None;
+    }
+    std::fs::read_to_string(&path)
+        .ok()
+        .filter(|s| !s.is_empty())
 }
 
 #[cfg(test)]

@@ -301,8 +301,15 @@ impl Default for RailConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BehaviorConfig {
-    /// Re-run `claude --resume` for restored tabs: `auto`, `prompt`, `off`.
+    /// Replaced by [`Self::resume`]. Nothing reads it (nothing ever did, for
+    /// Claude); kept so a file that still has it loads without a warning.
     pub restore_claude: RestoreClaude,
+    /// When a parked agent tab (every one, after a restart) starts its
+    /// conversation again: on a click, on focus, or never.
+    pub resume: Resume,
+    /// Park an agent tab after this many minutes idle and out of sight,
+    /// freeing the memory its agent holds. 0 never parks one by itself.
+    pub park_after_minutes: u32,
     /// Desktop notifications when an agent needs attention.
     pub notifications: bool,
     /// Scrollback lines kept per tab.
@@ -352,6 +359,29 @@ impl WindowsShell {
     }
 }
 
+/// When a parked tab's conversation starts again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Resume {
+    /// The tab shows its last screen until "resume session" is clicked.
+    #[default]
+    Click,
+    /// The tab resumes as soon as it is focused, as before parking existed.
+    Focus,
+    /// The tab never resumes by itself: it starts as a plain shell.
+    Off,
+}
+
+impl Resume {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Resume::Click => "click",
+            Resume::Focus => "focus",
+            Resume::Off => "off",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RestoreClaude {
@@ -382,6 +412,8 @@ impl Default for BehaviorConfig {
         BehaviorConfig {
             prefer_x11: false,
             restore_claude: RestoreClaude::Auto,
+            resume: Resume::Click,
+            park_after_minutes: 0,
             notifications: true,
             scrollback_lines: 10_000,
             extra_profile_dirs: Vec::new(),

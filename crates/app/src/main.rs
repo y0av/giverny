@@ -6,6 +6,7 @@ mod claude_watch;
 mod codex_watch;
 mod desktop;
 mod icon;
+mod ime;
 mod keymap;
 mod oom;
 mod overlays;
@@ -1244,6 +1245,8 @@ pub struct App {
     /// The window was opened see-through and can show it, so
     /// `window.opacity` applies (see `translucency`).
     see_through: bool,
+    /// The input method has text in composition (see `ime`).
+    ime_composing: bool,
     /// How that window is maximised (#78).
     maximize: titlebar::Maximize,
     /// That window's cursors, sized to the display (#100).
@@ -1805,6 +1808,7 @@ impl App {
             raise_by_remap: raises_by_remap(),
             frameless,
             see_through,
+            ime_composing: false,
             maximize,
             #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
             cursors: frameless
@@ -4856,6 +4860,10 @@ fn count_frame(ctx: &egui::Context) {
 impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         translucency::clear_color(self.see_through)
+    }
+
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        ime::drop_idle_preedits(&mut raw_input.events, &mut self.ime_composing);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {

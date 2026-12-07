@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Idle means idle again on KDE Plasma.** With an input method running, such
+  as Plasma's on-screen keyboard, a focused Giverny window drew 60 frames a
+  second and kept a CPU core busy while nothing on screen changed. Each
+  cursor position Giverny gave the input method came back as an empty
+  composition event, and that event asked for the next frame. Giverny now
+  ignores the echo.
 - **Starts on stock Fedora and KDE.** With none of the monospace fonts it
   looked for, Giverny panicked at launch. It now also tries Hack, Noto Sans
   Mono, Liberation Mono, Adwaita Mono and the FiraCode Nerd Font names, and

@@ -107,6 +107,25 @@ impl Chrome {
         }
     }
 
+    /// Text on a button filled with the accent: the panel or the text
+    /// colour, whichever stands out more against it, or black or white
+    /// where neither stands out enough (a mid-tone accent).
+    pub fn on_accent(&self) -> Color32 {
+        let best = |a: Color32, b: Color32| {
+            if contrast(a, self.accent) >= contrast(b, self.accent) {
+                a
+            } else {
+                b
+            }
+        };
+        let theirs = best(self.panel, self.fg);
+        if contrast(theirs, self.accent) >= 4.5 {
+            theirs
+        } else {
+            best(Color32::BLACK, Color32::WHITE)
+        }
+    }
+
     /// The colour a category with this index wears.
     pub fn category(&self, index: usize) -> Color32 {
         self.cats[index % self.cats.len()]
@@ -227,6 +246,10 @@ mod tests {
             assert!(contrast(c.dim, c.panel) >= 3.0, "{name}: hints on the rail");
             assert!(contrast(c.dim, c.fg) >= 1.5, "{name}: hints look like text");
             assert_ne!(c.accent, c.amber, "{name}: selection looks like attention");
+            assert!(
+                contrast(c.on_accent(), c.accent) >= 4.5,
+                "{name}: a filled button's label"
+            );
         }
     }
 

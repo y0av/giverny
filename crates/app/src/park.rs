@@ -25,7 +25,11 @@ use giverny_term::widget::RenderShared;
 use crate::chrome::Chrome;
 
 /// Height of the bar under a parked tab's screen.
-const BAR_H: f32 = 40.0;
+const BAR_H: f32 = 60.0;
+
+/// The resume button: big and filled, so a parked tab says at a glance
+/// what to do with it.
+const BUTTON: Vec2 = Vec2::new(220.0, 40.0);
 
 /// How long a resuming tab keeps its preview up at most: past it, whatever
 /// the terminal shows is the better answer.
@@ -377,44 +381,69 @@ fn show_in(
         egui::Stroke::new(1.0, chrome.dim.gamma_multiply(0.3)),
     );
     let mut resume = false;
-    ui.scope_builder(
-        UiBuilder::new().max_rect(bar_rect.shrink2(Vec2::new(12.0, 6.0))),
-        |ui| {
-            ui.horizontal_centered(|ui| match bar {
-                Bar::Parked {
-                    agent,
-                    focus_button,
-                } => {
-                    ui.label(
-                        egui::RichText::new(format!("parked · {agent} is not running"))
-                            .color(chrome.dim),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let button = egui::Button::new(
-                            egui::RichText::new("resume session").color(chrome.fg),
-                        )
-                        .fill(chrome.accent.gamma_multiply(0.25))
-                        .stroke(egui::Stroke::new(1.0, chrome.accent));
-                        let response = ui.add(button).on_hover_text(format!(
-                            "Start {agent} again on this conversation (Enter)"
-                        ));
-                        // Enter resumes: a focused button clicks on it.
-                        if focus_button
-                            && !ui.ctx().text_edit_focused()
-                            && ui.ctx().memory(|m| m.focused().is_none())
-                        {
-                            response.request_focus();
-                        }
-                        resume = response.clicked();
+    match bar {
+        Bar::Parked {
+            agent,
+            focus_button,
+        } => {
+            let galley = ui.painter().layout_no_wrap(
+                format!("parked · {agent} is not running"),
+                FontId::proportional(13.0),
+                chrome.dim,
+            );
+            let mid = bar_rect.center().y;
+            let label_x = bar_rect.min.x + 14.0;
+            let label_end = label_x + galley.size().x + 16.0;
+            // The button sits in the middle; the label stays left of it, and
+            // gives way in a pane too narrow for both.
+            let centred = bar_rect.center().x - BUTTON.x / 2.0;
+            let label_fits = label_end.max(centred) + BUTTON.x <= bar_rect.max.x - 12.0;
+            let x = if label_fits {
+                label_end.max(centred)
+            } else {
+                centred.max(bar_rect.min.x + 6.0)
+            };
+            if label_fits {
+                painter.galley(
+                    egui::pos2(label_x, mid - galley.size().y / 2.0),
+                    galley,
+                    chrome.dim,
+                );
+            }
+            let button = egui::Button::new(
+                egui::RichText::new("resume session")
+                    .size(16.0)
+                    .strong()
+                    .color(chrome.on_accent()),
+            )
+            .fill(chrome.accent)
+            .corner_radius(6.0);
+            let at = Rect::from_min_size(egui::pos2(x, mid - BUTTON.y / 2.0), BUTTON);
+            let response = ui
+                .put(at, button)
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(format!("Start {agent} again on this conversation (Enter)"));
+            // Enter resumes: a focused button clicks on it.
+            if focus_button
+                && !ui.ctx().text_edit_focused()
+                && ui.ctx().memory(|m| m.focused().is_none())
+            {
+                response.request_focus();
+            }
+            resume = response.clicked();
+        }
+        Bar::Resuming => {
+            ui.scope_builder(
+                UiBuilder::new().max_rect(bar_rect.shrink2(Vec2::new(12.0, 6.0))),
+                |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.add(egui::Spinner::new().size(14.0).color(chrome.dim));
+                        ui.label(egui::RichText::new("resuming…").color(chrome.dim));
                     });
-                }
-                Bar::Resuming => {
-                    ui.add(egui::Spinner::new().size(14.0).color(chrome.dim));
-                    ui.label(egui::RichText::new("resuming…").color(chrome.dim));
-                }
-            });
-        },
-    );
+                },
+            );
+        }
+    }
     resume
 }
 

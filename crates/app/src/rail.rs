@@ -795,6 +795,7 @@ pub fn show(app: &mut App, ui: &mut Ui) -> Vec<Action> {
             update_banner(app, ui, &mut actions);
             hooks_banner(app, ui, &mut actions);
             usage_panel(app, ui, dim, &mut actions);
+            settings_row(app, ui, &mut actions);
         });
 
     view_switch(app, ui, &mut actions);
@@ -2622,6 +2623,69 @@ fn codex_accounts(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
     }
 }
 
+/// The way into settings that needs no chord: a labelled row at the foot of
+/// the rail, where a sidebar keeps it. A bare gear in the accounts heading
+/// was missed, and read as the accounts' own settings when it was found.
+fn settings_row(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
+    let c = app.chrome;
+    let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::hover());
+    // The bottom panel can run wider than the rail shows: keep the button
+    // inside what is seen.
+    let right = row.max.x.min(ui.clip_rect().max.x);
+    let rect = Rect::from_min_max(
+        Pos2::new(row.min.x + 8.0, row.min.y + 6.0),
+        Pos2::new(right - 8.0, row.max.y - 6.0),
+    );
+    let response = ui
+        .interact(rect, ui.id().with("rail-settings"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let open = app.settings.is_some();
+    let p = ui.painter_at(rect.expand(1.0));
+    let fill = if open {
+        c.accent.gamma_multiply(0.25)
+    } else if response.hovered() {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+    };
+    let stroke = if open {
+        c.accent.gamma_multiply(0.6)
+    } else {
+        c.dim
+            .gamma_multiply(if response.hovered() { 0.6 } else { 0.35 })
+    };
+    p.rect(
+        rect,
+        6.0,
+        fill,
+        Stroke::new(1.0, stroke),
+        egui::StrokeKind::Inside,
+    );
+    let label = p.text(
+        Pos2::new(rect.min.x + 12.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        "⚙ settings",
+        FontId::monospace(11.5),
+        c.fg,
+    );
+    let hint = ui
+        .painter()
+        .layout_no_wrap("Ctrl+,".into(), FontId::monospace(9.5), c.dim);
+    if label.max.x + 12.0 + hint.size().x <= rect.max.x - 12.0 {
+        p.galley(
+            Pos2::new(
+                rect.max.x - 12.0 - hint.size().x,
+                rect.center().y - hint.size().y / 2.0,
+            ),
+            hint,
+            c.dim,
+        );
+    }
+    if response.clicked() {
+        actions.push(Action::ToggleSettings);
+    }
+}
+
 fn usage_panel(app: &App, ui: &mut Ui, dim: Color32, actions: &mut Vec<Action>) {
     let c = app.chrome;
     ui.add_space(6.0);
@@ -2655,18 +2719,6 @@ fn usage_panel(app: &App, ui: &mut Ui, dim: Color32, actions: &mut Vec<Action>) 
         {
             actions.push(Action::RefreshUsage);
             if app.cfg.codex.enabled { actions.push(Action::RefreshCodexUsage); }
-        }
-        // The way in that does not require knowing a chord.
-        if ui
-            .add(egui::Button::new(
-                egui::RichText::new("⚙")
-                    .font(FontId::monospace(11.0))
-                    .color(dim),
-            ))
-            .on_hover_text("settings  (Ctrl+,)")
-            .clicked()
-        {
-            actions.push(Action::ToggleSettings);
         }
     });
     if app.cfg.codex.enabled && !app.codex.accounts.is_empty() {

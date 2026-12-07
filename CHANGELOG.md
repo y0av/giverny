@@ -18,6 +18,9 @@
   waits on you, runs something in the background, has text typed since its
   last turn, or was started with flags a resume would drop. They replace
   `behavior.restore_claude`, which Giverny never read for Claude.
+- **Settings has its own row at the foot of the rail.** The way in was a
+  small gear in the accounts heading, easy to miss and easy to read as the
+  accounts' own settings. `Ctrl+,` still opens it.
 - **Idle means idle again on KDE Plasma.** With an input method running, such
   as Plasma's on-screen keyboard, a focused Giverny window drew 60 frames a
   second and kept a CPU core busy while nothing on screen changed. Each

@@ -321,7 +321,8 @@ pub fn show(
     let screen = Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.max.y - BAR_H));
     let bar_rect = Rect::from_min_max(egui::pos2(rect.min.x, screen.max.y), rect.max);
     let resume = show_in(ui, screen, bar_rect, shared, chrome, view, bar);
-    ui.allocate_rect(rect, Sense::hover());
+    // The space is taken, with no widget of its own over the button.
+    ui.advance_cursor_after_rect(rect);
     resume
 }
 

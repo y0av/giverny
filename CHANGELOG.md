@@ -18,6 +18,12 @@
   waits on you, runs something in the background, has text typed since its
   last turn, or was started with flags a resume would drop. They replace
   `behavior.restore_claude`, which Giverny never read for Claude.
+- **New setting: `window.blur`, frosted glass behind a see-through
+  window.** With `window.opacity` below 1.0, the desktop blurs what shows
+  through instead of showing it sharp, which keeps text readable at lower
+  opacity. The blur is the desktop's: KDE Plasma (Wayland and X11), macOS,
+  and Wayland desktops with the standard background-effect protocol do it;
+  GNOME and Windows ignore the setting. It changes live, in every window.
 - **Settings has its own row at the foot of the rail.** The way in was a
   small gear in the accounts heading, easy to miss and easy to read as the
   accounts' own settings. `Ctrl+,` still opens it.

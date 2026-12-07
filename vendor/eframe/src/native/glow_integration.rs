@@ -1122,7 +1122,10 @@ impl GlutinWindowContext {
                 actions_requested: Default::default(),
                 viewport_ui_cb: None,
                 gl_surface: None,
-                window: window.map(Arc::new),
+                // GIVERNY PATCH: the hook.
+                window: window
+                    .map(Arc::new)
+                    .inspect(super::winit_integration::window_opened),
                 egui_winit: None,
             },
         );
@@ -1201,7 +1204,9 @@ impl GlutinWindowContext {
             );
 
             egui_winit::update_viewport_info(&mut viewport.info, &self.egui_ctx, &window, true);
-            viewport.window.insert(Arc::new(window))
+            let window = viewport.window.insert(Arc::new(window));
+            super::winit_integration::window_opened(window); // GIVERNY PATCH
+            window
         };
 
         viewport.egui_winit.get_or_insert_with(|| {

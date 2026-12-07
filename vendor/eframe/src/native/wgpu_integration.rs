@@ -233,6 +233,7 @@ impl<'app> WgpuWinitApp<'app> {
         }
 
         let window = Arc::new(window);
+        winit_integration::window_opened(&window); // GIVERNY PATCH
 
         {
             profiling::scope!("set_window");
@@ -981,6 +982,7 @@ impl Viewport {
                 windows_id.insert(window.id(), viewport_id);
 
                 let window = Arc::new(window);
+                winit_integration::window_opened(&window); // GIVERNY PATCH
 
                 if let Err(err) =
                     pollster::block_on(painter.set_window(viewport_id, Some(Arc::clone(&window))))

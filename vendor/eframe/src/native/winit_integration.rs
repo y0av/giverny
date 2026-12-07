@@ -13,6 +13,22 @@ use egui_winit::accesskit_winit;
 ///
 /// These windows don't receive `RedrawRequested` events on Windows,
 /// so they need special handling to keep processing viewport commands.
+/// GIVERNY PATCH (not upstream, see README.md): called with every window
+/// eframe opens, the root and every viewport's, as soon as it exists.
+static WINDOW_OPENED: std::sync::OnceLock<fn(&Arc<Window>)> = std::sync::OnceLock::new();
+
+/// GIVERNY PATCH: set the hook [`window_opened`] calls. Only the first call
+/// takes.
+pub fn on_window_opened(hook: fn(&Arc<Window>)) {
+    let _ = WINDOW_OPENED.set(hook);
+}
+
+pub(crate) fn window_opened(window: &Arc<Window>) {
+    if let Some(hook) = WINDOW_OPENED.get() {
+        hook(window);
+    }
+}
+
 pub fn is_invisible_or_minimized(window: &Window) -> bool {
     window.is_visible() == Some(false) || window.is_minimized() == Some(true)
 }

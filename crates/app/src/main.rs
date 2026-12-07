@@ -1,5 +1,6 @@
 //! Giverny — a native terminal built around Claude Code.
 
+mod blur;
 mod capture;
 mod chrome;
 mod claude_watch;
@@ -709,6 +710,7 @@ fn main() -> eframe::Result {
     if see_through {
         viewport = viewport.with_transparent(true);
     }
+    blur::install(see_through && launch_cfg.window.blur);
     if let (true, Some([x, y, w, h])) = (open_laid, work_area) {
         viewport = viewport.with_position([x, y]).with_inner_size([w, h]);
     }
@@ -1635,6 +1637,7 @@ impl App {
         shared.install_ui_fonts(&cc.egui_ctx);
         giverny_term::pace::set_cheap_frames(draws_on_gpu(cc));
         let see_through = see_through && translucency::confirm(cc);
+        blur::set(see_through && cfg.window.blur);
         shared.opacity = opacity_for(see_through, &cfg);
         let chrome = chrome::Chrome::from_theme(&theme_for(&cfg.theme.name));
         chrome.apply(&cc.egui_ctx, &theme_for(&cfg.theme.name), shared.opacity);
@@ -3332,6 +3335,13 @@ impl App {
             && !self.see_through
         {
             tracing::info!("window.opacity: restart Giverny to make the window see-through");
+        }
+        if blur::set(self.see_through && cfg.window.blur) {
+            ctx.request_repaint();
+        } else if cfg.window.blur && !self.cfg.window.blur && !self.see_through {
+            tracing::info!(
+                "window.blur: shows only through a see-through window (window.opacity below 1.0)"
+            );
         }
         if self.cfg.codex != cfg.codex {
             self.codex.configure(&cfg.codex);

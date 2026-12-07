@@ -273,6 +273,22 @@ pub const SETTINGS: &[SettingDef] = &[
         },
     },
     SettingDef {
+        key: "window.blur",
+        label: "blur behind",
+        section: Section::Appearance,
+        doc: "Frosted glass: the desktop blurs what shows through a see-through window.",
+        note: &[
+            "Shows only with window opacity below 1.0. The blur is the",
+            "desktop's, so it works where the desktop offers it: KDE Plasma",
+            "(Wayland and X11), macOS, and Wayland desktops that speak the",
+            "standard background-effect protocol. GNOME and Windows ignore",
+            "it. How strong it is is the desktop's setting (on KDE, System",
+            "Settings > Desktop Effects > Blur).",
+        ],
+        needs_restart: false,
+        kind: Kind::Bool { default: false },
+    },
+    SettingDef {
         key: "titles.strip_host_prefix",
         label: "strip user@host:",
         section: Section::Titles,
@@ -933,6 +949,15 @@ mod tests {
             titles[glyph + 1..glyph + 3],
             ["rail.animate", "rail.calm_busy"]
         );
+    }
+
+    #[test]
+    fn blur_is_an_opt_in_appearance_switch() {
+        let def = by_key("window.blur").expect("window.blur is declared");
+        assert_eq!(def.section, Section::Appearance);
+        assert!(!def.needs_restart, "it changes live");
+        assert!(matches!(def.kind, Kind::Bool { default: false }));
+        assert!(!config::WindowConfig::default().blur);
     }
 
     #[test]

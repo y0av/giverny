@@ -193,6 +193,11 @@ mod native;
 #[cfg(target_os = "macos")]
 pub use native::macos::WindowChromeMetrics;
 
+/// GIVERNY PATCH: see `native::winit_integration::on_window_opened`.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
+pub use native::winit_integration::on_window_opened;
+
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
 pub use native::run::EframeWinitApplication;

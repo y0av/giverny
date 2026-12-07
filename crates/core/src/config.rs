@@ -248,6 +248,9 @@ pub struct WindowConfig {
     /// lets the desktop show through. Text and anything a program colours
     /// stay solid either way.
     pub opacity: f32,
+    /// Ask the desktop to blur what shows through a see-through window.
+    /// Only the compositor can: KDE Plasma and macOS do, others ignore it.
+    pub blur: bool,
 }
 
 impl WindowConfig {
@@ -272,7 +275,10 @@ impl WindowConfig {
 
 impl Default for WindowConfig {
     fn default() -> Self {
-        WindowConfig { opacity: 1.0 }
+        WindowConfig {
+            opacity: 1.0,
+            blur: false,
+        }
     }
 }
 
@@ -939,7 +945,13 @@ mod tests {
 
     #[test]
     fn opacity_is_kept_inside_what_the_app_paints() {
-        let at = |opacity| WindowConfig { opacity }.opacity();
+        let at = |opacity| {
+            WindowConfig {
+                opacity,
+                ..WindowConfig::default()
+            }
+            .opacity()
+        };
         assert_eq!(at(1.0), 1.0);
         assert_eq!(at(0.92), 0.92);
         assert_eq!(at(0.1), WindowConfig::MIN_OPACITY);
@@ -947,8 +959,20 @@ mod tests {
         assert_eq!(at(1.5), 1.0, "above 1.0 is solid, not an error");
         assert_eq!(at(f32::NAN), 1.0);
         assert!(!WindowConfig::default().translucent());
-        assert!(!WindowConfig { opacity: 2.0 }.translucent());
-        assert!(WindowConfig { opacity: 0.95 }.translucent());
+        assert!(
+            !WindowConfig {
+                opacity: 2.0,
+                ..WindowConfig::default()
+            }
+            .translucent()
+        );
+        assert!(
+            WindowConfig {
+                opacity: 0.95,
+                ..WindowConfig::default()
+            }
+            .translucent()
+        );
     }
 
     #[test]

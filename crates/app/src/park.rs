@@ -106,10 +106,11 @@ pub fn survives_resume(command: Option<&str>) -> bool {
     })
 }
 
-/// What a live tab last showed and was typed into, and since when: how long
-/// it has been idle.
+/// A live tab's idleness: since when nothing has happened in it, by its
+/// agent's turns and by your typing. What the screen does is not counted: a
+/// status line can redraw at rest, and an agent at rest is idle whatever it
+/// draws.
 struct Activity {
-    content: u64,
     input: u64,
     since: Instant,
     /// The input count when its agent last finished a turn: anything typed
@@ -252,30 +253,30 @@ impl Park {
             .min()
     }
 
-    /// Note what a live tab shows and has been typed, once a sweep.
-    pub fn observe(&mut self, tab: TabId, content: u64, input: u64, now: Instant) {
+    /// Note what has been typed into a live tab, once a sweep.
+    pub fn observe(&mut self, tab: TabId, input: u64, now: Instant) {
         let a = self.activity.entry(tab).or_insert(Activity {
-            content,
             input,
             since: now,
             input_at_turn_end: None,
         });
-        if a.content != content || a.input != input {
-            a.content = content;
+        if a.input != input {
             a.input = input;
             a.since = now;
         }
     }
 
-    /// `tab`'s agent finished a turn; `input` is the tab's input count then.
+    /// `tab`'s agent came to rest: a turn ended, or it started. `input` is
+    /// the tab's input count then.
     pub fn turn_ended(&mut self, tab: TabId, input: u64, now: Instant) {
-        let a = self.activity.entry(tab).or_insert(Activity {
-            content: 0,
-            input,
-            since: now,
-            input_at_turn_end: None,
-        });
-        a.input_at_turn_end = Some(input);
+        self.activity.insert(
+            tab,
+            Activity {
+                input,
+                since: now,
+                input_at_turn_end: Some(input),
+            },
+        );
     }
 
     /// Whether `tab` has been idle for `after`, with nothing typed since its
@@ -504,22 +505,25 @@ mod tests {
     }
 
     #[test]
-    fn idle_means_unchanged_and_nothing_typed_since_the_turn_ended() {
+    fn idle_counts_from_the_turn_ending_with_nothing_typed_since() {
         let mut park = Park::default();
         let t0 = Instant::now();
         let tab = TabId(4);
         let hour = Duration::from_secs(3600);
-        park.observe(tab, 10, 5, t0);
+        park.observe(tab, 5, t0);
         // No turn has ended under watch: what is in the prompt is unknown.
         assert!(!park.idle_for(tab, hour, t0 + hour));
         park.turn_ended(tab, 5, t0);
+        park.observe(tab, 5, t0 + Duration::from_secs(60));
         assert!(park.idle_for(tab, hour, t0 + hour));
         assert!(!park.idle_for(tab, hour, t0 + hour - Duration::from_secs(1)));
-        // Output moves the clock.
-        park.observe(tab, 11, 5, t0 + Duration::from_secs(60));
-        assert!(!park.idle_for(tab, hour, t0 + hour));
         // A keystroke after the turn may be a draft: never parked by itself.
-        park.observe(tab, 11, 6, t0 + Duration::from_secs(60));
+        park.observe(tab, 6, t0 + Duration::from_secs(60));
         assert!(!park.idle_for(tab, hour, t0 + hour * 3));
+        // The next turn ending starts the clock again, the prompt empty.
+        let t1 = t0 + hour * 3;
+        park.turn_ended(tab, 6, t1);
+        assert!(!park.idle_for(tab, hour, t1 + Duration::from_secs(1)));
+        assert!(park.idle_for(tab, hour, t1 + hour));
     }
 }

@@ -77,6 +77,9 @@ pub struct ClaudeTab {
     /// what a registry entry's `statusUpdatedAt` is told apart by, older
     /// than what the hooks said or newer.
     heard_at_ms: u64,
+    /// Times the agent came to rest: a session started, a turn ended. What
+    /// parking counts idleness from (`park`).
+    rests: u64,
     seen_in_scan: bool,
 }
 
@@ -105,6 +108,12 @@ fn cap_history(prompts: &mut Vec<String>) {
 }
 
 impl ClaudeTab {
+    /// Times this tab's agent came to rest: a session started or a turn
+    /// ended. Not a notification at rest, nor anything else said in between.
+    pub fn rests(&self) -> u64 {
+        self.rests
+    }
+
     /// Something this session started still works while the agent waits at
     /// its prompt: a background shell or delegated work. What the rail's
     /// three dots say.
@@ -914,6 +923,7 @@ impl ClaudeWatch {
             }
             Some("SessionStart") => {
                 entry.state = ClaudeState::Idle;
+                entry.rests += 1;
                 entry.agents = false;
                 entry.before_compact = None;
                 entry.set_session(
@@ -975,6 +985,7 @@ impl ClaudeWatch {
             }
             Some("Stop") => {
                 entry.before_compact = None;
+                entry.rests += 1;
                 entry.state = if is_active {
                     ClaudeState::Idle
                 } else {

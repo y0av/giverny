@@ -1315,9 +1315,10 @@ pub struct App {
     snapshots: HashMap<TabId, Snapshot>,
     /// Parked agent tabs: their previews, and parking's own bookkeeping.
     park: park::Park,
-    /// Whether each live agent tab's agent was at rest at the last sweep: a
-    /// change to at rest is a turn ending.
-    park_rest: HashMap<TabId, bool>,
+    /// Whether each live agent tab's agent was at rest at the last sweep,
+    /// and how many times it had come to rest: a change, at rest, is a turn
+    /// ending.
+    park_rest: HashMap<TabId, (bool, Option<u64>)>,
     /// Whether this process is on its way out on purpose, which is the
     /// difference between a clean shutdown and a crash in the state file.
     closing: bool,
@@ -3617,8 +3618,8 @@ impl App {
             let Some(command) = codex_watch::resume_command(&target, &sid, &cwd, shell) else {
                 continue;
             };
-            let automatic = self.cfg.codex.restore == config::RestoreClaude::Auto
-                || self.park.confirmed.remove(&id);
+            let confirmed = self.park.confirmed.remove(&id);
+            let automatic = self.cfg.codex.restore == config::RestoreClaude::Auto || confirmed;
             if automatic {
                 tracing::info!("tab {id:?}: resuming codex session {sid}");
                 self.pending_inject.push((
@@ -4111,13 +4112,21 @@ impl App {
                 continue;
             };
             let input = session.input_seq();
-            self.park.observe(id, session.content_seq(), input, now);
+            self.park.observe(id, input, now);
             let at_rest = matches!(
                 self.agent_state(id),
                 giverny_core::agent::AgentState::Idle | giverny_core::agent::AgentState::DoneUnseen
             );
-            let was = self.park_rest.insert(id, at_rest);
-            if at_rest && was != Some(true) {
+            // The agent coming to rest since the last sweep is a turn that
+            // ended, however short it was.
+            let rests = self
+                .claude
+                .tabs
+                .get(&id)
+                .map(|c| c.rests())
+                .or_else(|| self.codex.tabs.get(&id).map(|c| c.rests()));
+            let was = self.park_rest.insert(id, (at_rest, rests));
+            if at_rest && was != Some((at_rest, rests)) {
                 self.park.turn_ended(id, input, now);
             }
         }

@@ -35,6 +35,16 @@ pub struct CodexTab {
     pub session_id: Option<String>,
     ended: HashSet<String>,
     last_event_at: Option<u64>,
+    /// Times the agent came to rest: a session started, a turn ended.
+    rests: u64,
+}
+
+impl CodexTab {
+    /// Times this tab's agent came to rest: a session started or a turn
+    /// ended.
+    pub fn rests(&self) -> u64 {
+        self.rests
+    }
 }
 
 pub enum Answer {
@@ -277,6 +287,9 @@ impl CodexWatch {
         let capture = matches!(msg.hook_event(), Some("SessionStart" | "UserPromptSubmit"))
             || tab.session_id.is_none();
         tab.session_id = Some(sid.into());
+        if matches!(msg.hook_event(), Some("SessionStart" | "Stop")) {
+            tab.rests += 1;
+        }
         tab.state = match msg.hook_event() {
             Some("SessionStart" | "Interrupt") => AgentState::Idle,
             Some("PreToolUse")

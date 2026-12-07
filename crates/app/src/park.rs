@@ -20,6 +20,7 @@ use egui::{Align2, FontId, Rect, Sense, UiBuilder, Vec2};
 use giverny_core::agent::AgentState;
 use giverny_core::tabs::TabId;
 use giverny_term::frozen::{FrozenView, Saved};
+use giverny_term::render::opacity::see_through;
 use giverny_term::widget::RenderShared;
 
 use crate::chrome::Chrome;
@@ -367,7 +368,9 @@ fn show_in(
         }
         None => {
             let painter = ui.painter_at(screen);
-            painter.rect_filled(screen, 0.0, shared.theme.bg);
+            // As see-through as a live terminal: a solid fill would read as
+            // a black hole next to the others.
+            painter.rect_filled(screen, 0.0, see_through(shared.theme.bg, shared.opacity));
             painter.text(
                 screen.center(),
                 Align2::CENTER_CENTER,
@@ -378,7 +381,7 @@ fn show_in(
         }
     }
     let painter = ui.painter_at(bar_rect);
-    painter.rect_filled(bar_rect, 0.0, chrome.panel);
+    painter.rect_filled(bar_rect, 0.0, see_through(chrome.panel, shared.opacity));
     painter.hline(
         bar_rect.x_range(),
         bar_rect.min.y,

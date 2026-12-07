@@ -4481,10 +4481,13 @@ impl App {
                     agent,
                     focus_button: focused && !overlay && !walking,
                 };
+                // It paints its own see-through background, like a live
+                // terminal, so the backdrop has to leave its area alone.
+                let area = ui.available_rect_before_wrap();
                 if park::show(ui, &mut self.shared, &self.chrome, view, bar) {
                     actions.push(Action::Resume(tab));
                 }
-                return grid_rect;
+                return Some(area);
             }
         }
 

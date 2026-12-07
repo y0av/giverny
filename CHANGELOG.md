@@ -8,6 +8,10 @@
   cursor position Giverny gave the input method came back as an empty
   composition event, and that event asked for the next frame. Giverny now
   ignores the echo.
+- **A minimized window no longer keeps a core busy.** On Wayland, Giverny
+  waited for a frame the compositor never sends to a minimized window by
+  polling, flat out, until the window came back. It now sleeps until then,
+  with a fix backported from eframe 0.38.
 - **Starts on stock Fedora and KDE.** With none of the monospace fonts it
   looked for, Giverny panicked at launch. It now also tries Hack, Noto Sans
   Mono, Liberation Mono, Adwaita Mono and the FiraCode Nerd Font names, and

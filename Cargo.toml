@@ -54,6 +54,7 @@ notify = "8"
 # crate — which eframe uses for the clipboard — is the one that owns ours, so
 # drops have to be taught there. See vendor/smithay-clipboard/README.md.
 [patch.crates-io]
+eframe = { path = "vendor/eframe" }
 smithay-clipboard = { path = "vendor/smithay-clipboard" }
 
 [profile.release]

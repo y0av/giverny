@@ -4525,12 +4525,15 @@ impl App {
                         .chain(prompt_copy::layers(tab, rt.prompt_copy.last())),
                 );
                 rt.view.owns_keys = focused;
-                let response = rt.view.show(ui, &mut self.shared, session);
                 // Coming back from parked: the preview stays over the
-                // terminal until the agent has drawn its own screen.
+                // terminal until the agent has drawn its own screen, and the
+                // terminal under it is not painted, or its see-through
+                // background and the preview's would stack.
                 let covering =
                     self.park
                         .covering(tab, session.alt_screen(), exited, Instant::now());
+                rt.view.painted = !covering;
+                let response = rt.view.show(ui, &mut self.shared, session);
                 if covering {
                     let paths = &self.paths;
                     let view = self.park.view(tab, || state::load_screen(paths, tab));

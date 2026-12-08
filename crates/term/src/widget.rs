@@ -164,6 +164,12 @@ pub struct TabView {
     /// hints, Escape out of them). With several on screen only the focused
     /// one does; set by the app before [`TabView::show`].
     pub owns_keys: bool,
+    /// Whether the terminal is painted. The app clears it while it draws
+    /// something of its own over the whole terminal (a resuming tab's
+    /// preview): in a see-through window the two backgrounds would stack,
+    /// and the pane would come out darker than the rest. The terminal is
+    /// still laid out and still takes keys.
+    pub painted: bool,
     /// Whether the last frame was built with a hollow cursor.
     last_hollow: bool,
 }
@@ -265,6 +271,7 @@ impl Default for TabView {
             paste_chord: input::PasteChord::default(),
             paste_image: false,
             owns_keys: true,
+            painted: true,
             last_hollow: false,
         }
     }
@@ -498,6 +505,22 @@ impl TabView {
             });
         }
 
+        // Let the platform position IME candidate windows near the pane.
+        if response.has_focus() {
+            let cursor_pos = Pos2::new(rect.min.x, rect.min.y);
+            ui.ctx().output_mut(|o| {
+                o.ime = Some(egui::output::IMEOutput {
+                    purpose: egui::IMEPurpose::Terminal,
+                    rect: Rect::from_min_size(cursor_pos, Vec2::new(cw_pt, ch_pt)),
+                    cursor_rect: Rect::from_min_size(cursor_pos, Vec2::new(1.0, ch_pt)),
+                    should_interrupt_composition: false,
+                });
+            });
+        }
+
+        if !self.painted {
+            return response;
+        }
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, see_through(shared.theme.bg, shared.opacity));
         // Search match rows, as bands across the grid.
@@ -579,19 +602,6 @@ impl TabView {
                 Vec2::new((len as f32 * metrics.cell_w as f32) / ppp, 1.0),
             );
             painter.rect_filled(underline, 0.0, shared.theme.ansi[12]);
-        }
-
-        // Let the platform position IME candidate windows near the pane.
-        if response.has_focus() {
-            let cursor_pos = Pos2::new(rect.min.x, rect.min.y);
-            ui.ctx().output_mut(|o| {
-                o.ime = Some(egui::output::IMEOutput {
-                    purpose: egui::IMEPurpose::Terminal,
-                    rect: Rect::from_min_size(cursor_pos, Vec2::new(cw_pt, ch_pt)),
-                    cursor_rect: Rect::from_min_size(cursor_pos, Vec2::new(1.0, ch_pt)),
-                    should_interrupt_composition: false,
-                });
-            });
         }
 
         response

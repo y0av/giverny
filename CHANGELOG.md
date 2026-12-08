@@ -29,7 +29,8 @@
   first row. It copies the prompt as you sent it, with a paste the agent
   shows as `[Pasted text #1 +40 lines]` in full and your own line breaks,
   not the screen's wrapping. When Giverny cannot tell which prompt a row
-  is, the button copies what the screen shows, and says so.
+  is, the button copies what the screen shows, and says so. The pinned
+  prompt bar at the top of a Claude tab has one too.
 - **Settings has its own row at the foot of the rail.** The way in was a
   small gear in the accounts heading, easy to miss and easy to read as the
   accounts' own settings. `Ctrl+,` still opens it.

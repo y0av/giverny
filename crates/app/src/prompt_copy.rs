@@ -393,9 +393,8 @@ pub fn show(
     found: &[Found],
     history: &[String],
 ) -> bool {
-    let done_id = egui::Id::unique(("giverny-prompt-copied", tab.0));
-    let done: Option<(usize, Instant)> = ctx.data(|d| d.get_temp(done_id));
-    let side = cell.y.max(12.0);
+    let done = egui::Id::unique(("giverny-prompt-copied", tab.0));
+    let side = side(cell.y);
     let right = (grid.min.x + f32::from(cols) * cell.x).min(grid.max.x);
     let mut clicked = false;
     for (n, f) in found.iter().enumerate() {
@@ -404,52 +403,84 @@ pub fn show(
             continue;
         }
         let at = egui::pos2(right - side - 2.0, top + (cell.y - side) / 2.0);
-        let copied = done.is_some_and(|(row, when)| row == f.row && when.elapsed() < SHOW_DONE);
         egui::Area::new(area_id(tab, n))
             .order(egui::Order::Middle)
             .fixed_pos(at)
             .constrain(false)
             .fade_in(false)
             .show(ctx, |ui| {
-                let (rect, response) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
-                paint(ui.painter(), rect, chrome, response.hovered(), copied);
+                let (id, rect) = ui.allocate_space(Vec2::splat(side));
                 let tip = match f.what {
                     What::Prompt(_) => "Copy this prompt",
                     What::Screen(_) => "Copy this prompt as shown (its full text is not known)",
                 };
-                let response = response
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(tip);
-                if response.clicked() {
-                    let text = match &f.what {
-                        What::Prompt(i) => history.get(*i).cloned(),
-                        What::Screen(text) => Some(text.clone()),
-                    };
-                    if let Some(text) = text {
-                        ctx.copy_text(text);
-                        ctx.data_mut(|d| d.insert_temp(done_id, (f.row, Instant::now())));
-                        ctx.request_repaint_after(SHOW_DONE);
-                    }
-                    clicked = true;
-                }
+                clicked |= button(ui, rect, id, chrome, (done, f.row), tip, || match &f.what {
+                    What::Prompt(i) => history.get(*i).cloned(),
+                    What::Screen(text) => Some(text.clone()),
+                });
             });
     }
     clicked
 }
 
+/// A button's side, in points, on rows `row` points high.
+pub(crate) fn side(row: f32) -> f32 {
+    row.max(12.0)
+}
+
+/// A copy button at `rect`: a click puts `text()` on the clipboard, and a
+/// check mark shows for a moment after. `done` is where that moment is
+/// kept, and which of the buttons sharing it it was. True when clicked.
+pub(crate) fn button(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    id: egui::Id,
+    chrome: &Chrome,
+    (done, which): (egui::Id, usize),
+    tip: &str,
+    text: impl FnOnce() -> Option<String>,
+) -> bool {
+    let ctx = ui.ctx().clone();
+    let copied = ctx
+        .data(|d| d.get_temp::<(usize, Instant)>(done))
+        .is_some_and(|(at, when)| at == which && when.elapsed() < SHOW_DONE);
+    let response = ui.interact(rect, id, Sense::click());
+    paint(ui.painter(), rect, chrome, response.hovered(), copied);
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip);
+    if !response.clicked() {
+        return false;
+    }
+    if let Some(text) = text() {
+        ctx.copy_text(text);
+        ctx.data_mut(|d| d.insert_temp(done, (which, Instant::now())));
+        ctx.request_repaint_after(SHOW_DONE);
+    }
+    true
+}
+
 /// Two sheets, one over the other; a check mark once copied. Laid on
 /// whole pixels, so its one-pixel lines stay sharp at any scale.
+///
+/// At rest it is faint and see-through: it sits over the end of a prompt's
+/// row, and a long row reaches the edge. Hovered, it is solid.
 fn paint(p: &egui::Painter, r: Rect, chrome: &Chrome, hover: bool, copied: bool) {
     let ppp = p.pixels_per_point();
+    let px = 1.0 / ppp;
     let snap = |v: f32| (v * ppp).round() / ppp;
-    let fill = mix(chrome.panel, chrome.fg, if hover { 0.30 } else { 0.16 });
+    let fill = if hover {
+        mix(chrome.panel, chrome.fg, 0.30)
+    } else {
+        chrome.fg.gamma_multiply(0.06)
+    };
     p.rect_filled(r.shrink(1.0), 3.0, fill);
     let ink = if copied {
         chrome.accent
     } else if hover {
         chrome.fg
     } else {
-        mix(chrome.panel, chrome.fg, 0.75)
+        chrome.fg.gamma_multiply(0.40)
     };
     let s = r.height();
     let c = r.center();
@@ -462,7 +493,7 @@ fn paint(p: &egui::Painter, r: Rect, chrome: &Chrome, hover: bool, copied: bool)
         p.add(egui::Shape::line(tick, Stroke::new(1.6, ink)));
         return;
     }
-    let line = Stroke::new((ppp.round().max(1.0)) / ppp, ink);
+    let line = Stroke::new(ppp.round().max(1.0) * px, ink);
     let sheet = |x: f32, y: f32| {
         Rect::from_min_max(
             egui::pos2(snap(c.x + x * s), snap(c.y + y * s)),
@@ -471,8 +502,17 @@ fn paint(p: &egui::Painter, r: Rect, chrome: &Chrome, hover: bool, copied: bool)
     };
     let back = sheet(-0.30, -0.32);
     let front = sheet(-0.10, -0.16);
-    p.rect_stroke(back, 1.5, line, StrokeKind::Inside);
-    p.rect_filled(front, 1.5, fill);
+    // Only the part of the back sheet the front one does not cover: with
+    // nothing opaque on top, the hidden part would show through.
+    let h = line.width / 2.0;
+    let edge = vec![
+        egui::pos2(front.min.x, back.max.y - h),
+        egui::pos2(back.min.x + h, back.max.y - h),
+        egui::pos2(back.min.x + h, back.min.y + h),
+        egui::pos2(back.max.x - h, back.min.y + h),
+        egui::pos2(back.max.x - h, front.min.y),
+    ];
+    p.add(egui::Shape::line(edge, line));
     p.rect_stroke(front, 1.5, line, StrokeKind::Inside);
 }
 

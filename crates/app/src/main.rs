@@ -4589,14 +4589,22 @@ impl App {
                             })
                             .map(|i| history[i].as_str())
                     });
+                let size = session.size();
+                let ppp = ctx.pixels_per_point();
+                let cell = egui::vec2(
+                    f32::from(size.cell_width) / ppp,
+                    f32::from(size.cell_height) / ppp,
+                );
+                let grid_right =
+                    (response.rect.min.x + f32::from(size.cols) * cell.x).min(response.rect.max.x);
                 match pinned {
                     Some(prompt) => {
-                        let row = session.size().cell_height as f32 / ctx.pixels_per_point();
                         if prompt_bar::show(
                             ctx,
                             &self.chrome,
                             response.rect,
-                            row,
+                            grid_right,
+                            cell.y,
                             self.shared.font_size,
                             tab,
                             prompt,
@@ -4626,12 +4634,6 @@ impl App {
                                 .get(session.content_seq(), agent, history, from, || {
                                     session.viewport_rows()
                                 });
-                        let size = session.size();
-                        let ppp = ctx.pixels_per_point();
-                        let cell = egui::vec2(
-                            f32::from(size.cell_width) / ppp,
-                            f32::from(size.cell_height) / ppp,
-                        );
                         if prompt_copy::show(
                             ctx,
                             &self.chrome,

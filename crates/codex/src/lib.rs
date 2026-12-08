@@ -2,6 +2,7 @@
 //! Never opens credential files or makes HTTP requests itself.
 pub mod hooks;
 pub mod rpc;
+pub mod transcript;
 pub mod usage;
 
 use serde::{Deserialize, Serialize};

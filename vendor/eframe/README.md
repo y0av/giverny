@@ -1,22 +1,27 @@
 # eframe (patched)
 
-Upstream [eframe](https://github.com/emilk/egui/tree/0.35.0/crates/eframe)
-0.35.0 (MIT OR Apache-2.0, see `LICENSE-MIT`) with one change, backported from
-eframe 0.38 ([egui#8326]): `check_redraw_requests` in `src/native/run.rs` no
-longer switches the event loop to `ControlFlow::Poll` after asking a window to
-redraw, and always leaves it on `Wait` or `WaitUntil`.
+Upstream [eframe](https://github.com/emilk/egui/tree/0.38.0/crates/eframe)
+0.38.0 (MIT OR Apache-2.0, see `LICENSE-MIT`) with one change of Giverny's
+own, not upstream (marked `GIVERNY PATCH`): `eframe::on_window_opened` sets a
+hook called with every winit window eframe opens, the root's and every
+viewport's. Giverny's `window.blur` (`crates/app/src/blur.rs`) needs the
+winit window to ask the compositor for blur, and egui hands out none for its
+viewports.
 
 It is applied to the whole build with `[patch.crates-io]` in the workspace root.
 
-## Why a fork exists at all
+## Moving to a newer eframe
 
-On Wayland, winit delivers `RedrawRequested` only once the compositor sends a
-frame callback, and KWin sends none to a minimized window. eframe 0.35 polled
-the event loop until the redraw arrived, so a minimized Giverny kept a whole
-CPU core busy without drawing a single frame. winit 0.30 cannot tell a Wayland
-client that it is minimized, so eframe's own guard for invisible windows never
-fires there.
+Copy the new release's `src`, `data` and `Cargo.toml` over these, then put the
+hook back: `on_window_opened` and `window_opened` in
+`src/native/winit_integration.rs`, the re-export in `src/lib.rs`, and a
+`window_opened` call wherever a window is wrapped in its `Arc`: two places in
+`src/native/wgpu_integration.rs` (the root window and a viewport's), two in
+`src/native/glow_integration.rs`. `grep -rn "GIVERNY PATCH" src` lists them.
+If egui ever offers a way to reach a viewport's winit window, or blur through
+`ViewportBuilder`, the fork can go.
 
-Delete this fork when Giverny moves to eframe 0.38 or later.
+Before eframe 0.38 this copy also carried a backport of eframe 0.36.2's fix for
+a busy-looping event loop on Wayland ([egui#8398]); 0.38 has it upstream.
 
-[egui#8326]: https://github.com/emilk/egui/issues/8326
+[egui#8398]: https://github.com/emilk/egui/pull/8398

@@ -13,6 +13,7 @@ use giverny_core::tabs::TabId;
 use giverny_term::render::bidi::{self, Dir};
 
 use crate::chrome::{Chrome, mix};
+use crate::prompt_copy;
 
 /// The most of a prompt the one line ever lays out. It is cut to the width
 /// anyway; this only spares laying out a pasted log to show its first words.
@@ -191,7 +192,7 @@ fn first_line_start(prompt: &str, max: usize) -> Vec<char> {
 /// be the prompt's start, and at least [`MATCH_MIN`] of it (or all of a
 /// shorter prompt). Past [`MATCH_CHARS`] the two may part: what a terminal
 /// does to wide characters or tabs is not this check's business.
-fn agreement(prompt: &str, got: &[char]) -> Option<usize> {
+pub(crate) fn agreement(prompt: &str, got: &[char]) -> Option<usize> {
     // One more than the row, to tell a prompt that ends with the row from
     // one that goes on past it: no more of it can ever match.
     let want = first_line_start(prompt, got.len() + 1);
@@ -332,7 +333,7 @@ pub fn text_size(terminal: f32, row: f32) -> f32 {
 }
 
 fn open_id(tab: TabId) -> egui::Id {
-    egui::Id::new(("giverny-prompt-bar", tab.0))
+    egui::Id::unique(("giverny-prompt-bar", tab.0))
 }
 
 /// The layer the closed bar is drawn in, over the grid. The wheel goes
@@ -377,10 +378,16 @@ pub fn fill(chrome: &Chrome) -> Color32 {
 ///
 /// Open, the bar *becomes* the whole prompt, one panel from the same top
 /// edge: the line it showed is the panel's first, not a second copy above it.
+///
+/// At its right end, open or closed, a button copies the prompt, in line
+/// with the copy buttons on the prompts below it (`right` is where the
+/// grid's cells end).
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ctx: &egui::Context,
     chrome: &Chrome,
     over: Rect,
+    right: f32,
     row: f32,
     text: f32,
     tab: TabId,
@@ -392,16 +399,24 @@ pub fn show(
     let fill = fill(chrome);
     let rule = mix(chrome.panel, chrome.fg, 0.25);
     let font = FontId::monospace(text_size(text, row));
-    // Where the one line's text starts, and the room the marker keeps. The
-    // room is kept whether or not there is a marker, so a prompt that fits
-    // is decided at the same width either way.
+    // The copy button, where the ones on the prompts in the grid are.
+    let side = prompt_copy::side(height);
+    let copy = Rect::from_min_size(
+        egui::pos2(right - side - 2.0, over.min.y + (height - side) / 2.0),
+        Vec2::splat(side),
+    );
+    // Where the one line's text starts, and the room the copy button and
+    // the marker left of it keep. The room is kept whether or not there is
+    // a marker, so a prompt that fits is decided at the same width either
+    // way.
     const LEFT: f32 = 10.0;
-    const RIGHT: f32 = 26.0;
+    let marker = copy.min.x - 6.0;
+    let right_room = (over.max.x - marker + 16.0).clamp(26.0, 120.0);
 
     // The one line, laid out at this width: whether it was cut is what
     // says there is more to see, and a resize can change the answer.
     let (line, capped) = one_line_cut(prompt, LINE_CHARS);
-    let width = (over.width() - LEFT - RIGHT).max(0.0);
+    let width = (over.width() - LEFT - right_room).max(0.0);
     let rtl = bidi::first_strong(line.chars()) == Some(Dir::Rtl);
     let (galley, elided) = if rtl || line.chars().any(bidi::is_rtl) {
         // Cut in reading order: egui cuts the right-hand end, which in a
@@ -452,12 +467,12 @@ pub fn show(
                     .fill(fill)
                     .inner_margin(egui::Margin {
                         left: LEFT as i8,
-                        right: RIGHT as i8,
+                        right: right_room.round() as i8,
                         top: pad,
                         bottom: pad.max(6),
                     })
                     .show(ui, |ui| {
-                        ui.set_width(over.width() - LEFT - RIGHT);
+                        ui.set_width(width);
                         egui::ScrollArea::vertical()
                             .max_height(max_height)
                             .show(ui, |ui| {
@@ -486,14 +501,14 @@ pub fn show(
                 let y = rect.center().y - galley.size().y / 2.0;
                 // A Hebrew prompt starts at the right, where it is read from.
                 let x = if rtl {
-                    rect.max.x - RIGHT - galley.size().x
+                    rect.max.x - right_room - galley.size().x
                 } else {
                     rect.min.x + LEFT
                 };
                 p.galley(egui::pos2(x, y), galley, chrome.fg);
                 rect
             };
-            let p = ui.painter();
+            let p = ui.painter().clone();
             // A hairline under it keeps it apart from the row below.
             p.hline(rect.x_range(), rect.max.y - 0.5, Stroke::new(1.0, rule));
             // Clicks only, anywhere on it: a focusable bar would take the
@@ -501,21 +516,35 @@ pub fn show(
             // open, so the click hands the keyboard back to the terminal; it
             // just does nothing else, and does not look like it would.
             let response = ui.interact(rect, open_id.with("click"), Sense::CLICK);
+            // On top of the bar, so a click on it is the button's alone.
+            let copied = prompt_copy::button(
+                ui,
+                copy,
+                open_id.with("copy"),
+                chrome,
+                (open_id.with("copied"), 0),
+                "Copy this prompt",
+                || Some(prompt.to_string()),
+            );
             if !more {
-                return response;
+                return (response, copied);
             }
             p.text(
-                egui::pos2(rect.max.x - 10.0, rect.min.y + height / 2.0),
+                egui::pos2(marker, rect.min.y + height / 2.0),
                 egui::Align2::RIGHT_CENTER,
                 if open { "▴" } else { "▾" },
                 font.clone(),
                 chrome.dim,
             );
-            response.on_hover_cursor(egui::CursorIcon::PointingHand)
+            (
+                response.on_hover_cursor(egui::CursorIcon::PointingHand),
+                copied,
+            )
         });
     let rect = shown.response.rect;
-    let clicked = shown.inner.clicked();
-    if clicked && more {
+    let (bar, copied) = shown.inner;
+    let clicked = bar.clicked() || copied;
+    if bar.clicked() && more {
         open = !open;
     } else if open {
         // A click anywhere else puts it away, as a menu would.
@@ -534,6 +563,7 @@ pub fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_frame::RunFrame;
 
     #[test]
     fn a_prompt_becomes_one_line() {
@@ -901,7 +931,7 @@ mod tests {
         )
         .expect("a monospace font")
         .install_ui_fonts(&ctx);
-        let _ = ctx.run_ui(Default::default(), |_| {});
+        let _ = ctx.run_frame(Default::default(), |_| {});
         ctx
     }
 
@@ -946,5 +976,65 @@ mod tests {
         );
         assert_eq!(one_line("אבג דהו", 5), "אבג ד…", "characters, not bytes");
         assert_eq!(one_line("", 5), "");
+    }
+
+    #[test]
+    fn the_bars_copy_button_copies_the_prompt_and_the_rest_opens_it() {
+        use giverny_term::render::theme::Theme;
+        let ctx = egui::Context::default();
+        let chrome = Chrome::from_theme(&Theme::monet_dark());
+        let grid = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(400.0, 200.0));
+        let prompt = "fix the build\nthen run the tests";
+        let frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(grid),
+                events,
+                ..Default::default()
+            };
+            let mut clicked = false;
+            let out = ctx.run_frame(input, |ui| {
+                clicked = show(ui.ctx(), &chrome, grid, 396.0, 16.0, 13.0, TabId(1), prompt);
+            });
+            let copied: Vec<String> = out
+                .platform_output
+                .commands
+                .into_iter()
+                .filter_map(|c| match c {
+                    egui::OutputCommand::CopyText(t) => Some(t),
+                    _ => None,
+                })
+                .collect();
+            let open = ctx.data(|d| d.get_temp::<bool>(open_id(TabId(1))).unwrap_or(false));
+            (clicked, copied, open)
+        };
+        let click = |pos| {
+            let press = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(vec![egui::Event::PointerMoved(pos), press(true)]);
+            frame(vec![press(false)])
+        };
+        frame(vec![]);
+        frame(vec![]);
+        // In line with the grid's buttons: its right edge 2 points in from
+        // where the cells end.
+        assert_eq!(
+            click(egui::pos2(396.0 - 2.0 - 8.0, 8.0)),
+            (true, vec![prompt.to_string()], false),
+            "the button copies and leaves the bar shut"
+        );
+        assert_eq!(
+            click(egui::pos2(100.0, 8.0)),
+            (true, vec![], true),
+            "the rest of the bar opens it"
+        );
+        assert_eq!(
+            click(egui::pos2(396.0 - 2.0 - 8.0, 8.0)),
+            (true, vec![prompt.to_string()], true),
+            "open, it still copies, and stays open"
+        );
     }
 }

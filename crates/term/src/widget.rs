@@ -34,8 +34,8 @@ pub const DEFAULT_FONT_SIZE: f32 = 13.0;
 
 /// Render resources shared by all tabs.
 pub struct RenderShared {
-    fonts: FontSet,
-    atlas: Atlas,
+    pub(crate) fonts: FontSet,
+    pub(crate) atlas: Atlas,
     pub theme: Theme,
     /// Font size in logical points.
     pub font_size: f32,
@@ -43,7 +43,7 @@ pub struct RenderShared {
     /// the window was not made see-through.
     pub opacity: f32,
     metrics: Option<(u32, CellMetrics)>,
-    generation: u32,
+    pub(crate) generation: u32,
 }
 
 impl RenderShared {
@@ -70,7 +70,7 @@ impl RenderShared {
         self.generation = self.generation.wrapping_add(1);
     }
 
-    fn metrics_for(&mut self, px: f32) -> CellMetrics {
+    pub(crate) fn metrics_for(&mut self, px: f32) -> CellMetrics {
         let key = px.to_bits();
         if let Some((k, m)) = self.metrics
             && k == key
@@ -164,6 +164,12 @@ pub struct TabView {
     /// hints, Escape out of them). With several on screen only the focused
     /// one does; set by the app before [`TabView::show`].
     pub owns_keys: bool,
+    /// Whether the terminal is painted. The app clears it while it draws
+    /// something of its own over the whole terminal (a resuming tab's
+    /// preview): in a see-through window the two backgrounds would stack,
+    /// and the pane would come out darker than the rest. The terminal is
+    /// still laid out and still takes keys.
+    pub painted: bool,
     /// Whether the last frame was built with a hollow cursor.
     last_hollow: bool,
 }
@@ -265,6 +271,7 @@ impl Default for TabView {
             paste_chord: input::PasteChord::default(),
             paste_image: false,
             owns_keys: true,
+            painted: true,
             last_hollow: false,
         }
     }
@@ -498,6 +505,22 @@ impl TabView {
             });
         }
 
+        // Let the platform position IME candidate windows near the pane.
+        if response.has_focus() {
+            let cursor_pos = Pos2::new(rect.min.x, rect.min.y);
+            ui.ctx().output_mut(|o| {
+                o.ime = Some(egui::output::IMEOutput {
+                    purpose: egui::IMEPurpose::Terminal,
+                    rect: Rect::from_min_size(cursor_pos, Vec2::new(cw_pt, ch_pt)),
+                    cursor_rect: Rect::from_min_size(cursor_pos, Vec2::new(1.0, ch_pt)),
+                    should_interrupt_composition: false,
+                });
+            });
+        }
+
+        if !self.painted {
+            return response;
+        }
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, see_through(shared.theme.bg, shared.opacity));
         // Search match rows, as bands across the grid.
@@ -579,18 +602,6 @@ impl TabView {
                 Vec2::new((len as f32 * metrics.cell_w as f32) / ppp, 1.0),
             );
             painter.rect_filled(underline, 0.0, shared.theme.ansi[12]);
-        }
-
-        // Let the platform position IME candidate windows near the pane.
-        if response.has_focus() {
-            let cursor_pos = Pos2::new(rect.min.x, rect.min.y);
-            ui.ctx().output_mut(|o| {
-                o.ime = Some(egui::output::IMEOutput {
-                    rect: Rect::from_min_size(cursor_pos, Vec2::new(cw_pt, ch_pt)),
-                    cursor_rect: Rect::from_min_size(cursor_pos, Vec2::new(1.0, ch_pt)),
-                    should_interrupt_composition: false,
-                });
-            });
         }
 
         response
@@ -1349,7 +1360,10 @@ fn button_code(button: PointerButton) -> Option<MouseCode> {
 /// A drawn cell → the grid cell it shows. On a row drawn right to left the
 /// column under the pointer is not the cell's column, and the left half of
 /// a right-to-left letter is the end of it, not the start.
-fn grid_cell(orders: &[(u16, RowOrder)], (col, line, side): (u16, u16, Side)) -> (u16, u16, Side) {
+pub(crate) fn grid_cell(
+    orders: &[(u16, RowOrder)],
+    (col, line, side): (u16, u16, Side),
+) -> (u16, u16, Side) {
     let Some((_, order)) = orders.iter().find(|(l, _)| *l == line) else {
         return (col, line, side);
     };
@@ -1379,7 +1393,7 @@ fn drawn_span(orders: &[(u16, RowOrder)], line: u16, start: u16, len: u16) -> (u
 }
 
 /// Pointer position → 0-based viewport cell + cell side.
-fn cell_at(rect: Rect, ppp: f32, m: CellMetrics, pos: Pos2) -> (u16, u16, Side) {
+pub(crate) fn cell_at(rect: Rect, ppp: f32, m: CellMetrics, pos: Pos2) -> (u16, u16, Side) {
     let x_px = ((pos.x - rect.min.x) * ppp).max(0.0);
     let y_px = ((pos.y - rect.min.y) * ppp).max(0.0);
     let col = (x_px / m.cell_w as f32).floor() as u16;

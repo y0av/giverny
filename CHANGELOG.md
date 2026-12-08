@@ -1,31 +1,32 @@
 # Changelog
 
-## Unreleased
+## v1.9.0 — 2026-12-08
 
-- **Idle means idle again on KDE Plasma.** With an input method running, such
-  as Plasma's on-screen keyboard, a focused Giverny window drew 60 frames a
-  second and kept a CPU core busy while nothing on screen changed. Each
-  cursor position Giverny gave the input method came back as an empty
-  composition event, and that event asked for the next frame. Giverny now
-  ignores the echo.
-- **A minimized window no longer keeps a core busy.** On Wayland, Giverny
-  waited for a frame the compositor never sends to a minimized window by
-  polling, flat out, until the window came back. It now sleeps until then,
-  with a fix backported from eframe 0.38.
-- **Starts on stock Fedora and KDE.** With none of the monospace fonts it
-  looked for, Giverny panicked at launch. It now also tries Hack, Noto Sans
-  Mono, Liberation Mono, Adwaita Mono and the FiraCode Nerd Font names, and
-  failing all of them uses any monospaced font installed.
-- **Claude Code's spinner draws on Fedora.** Without DejaVu, no fallback
-  font had braille, so the spinner had no glyph. Adwaita Mono and Noto Sans
-  Symbols 2 are now tried as fallbacks.
-- **Codex usage keeps updating after a Node upgrade.** Launched from the
-  desktop, Giverny could not find a Codex installed through nvm, and a path
-  set in Settings broke when nvm removed that Node version: the meters froze
-  on the last reading. Giverny now looks on PATH and then in the usual
-  install folders, newest nvm version first, and uses that when the
-  configured path no longer exists. Inside WSL it also asks an interactive
-  bash, where nvm adds itself.
+- **Parked tabs free memory.** An idle Claude Code or Codex holds a few
+  hundred MB. Parking a tab closes the agent, keeps the conversation, and
+  shows its last screen grayed with a "resume session" button (or Enter).
+  Right-click a tab to park it, or "park all idle". After a restart every
+  agent tab starts parked, so nothing runs until you open it.
+- **New settings.** `behavior.resume = "focus"` resumes a parked tab as soon
+  as you open it, and `"off"` never does; it replaces
+  `behavior.restore_claude`. `behavior.park_after_minutes` parks tabs left
+  idle out of sight; it is off by default, and never parks a tab that is
+  working, waiting on you or running something in the background.
+  `window.blur` puts frosted glass behind a see-through window on KDE Plasma
+  and macOS.
+- **Copy a prompt you sent.** Each prompt in a Claude Code or Codex tab, and
+  the pinned prompt bar, has a copy button. It copies the prompt as sent,
+  with pasted text in full.
+- **Usage refresh no longer fills `claude --resume`.** Each refresh was
+  saved as an empty Claude session, over a hundred a day per account.
+  Refreshes are no longer saved, and an account whose numbers Claude Code
+  2.1 will not refresh is no longer asked every few minutes. The refresh
+  button in the rail still asks.
+- **Settings is a button at the foot of the rail.** `Ctrl+,` still opens it.
+- **egui 0.38.** Slightly rounder buttons and roomier lists. Building from
+  source needs Rust 1.95 or later.
+- **Codex usage keeps updating after a Node upgrade** with nvm, inside WSL
+  too.
 
 ## v1.8.0 — 2026-11-17
 

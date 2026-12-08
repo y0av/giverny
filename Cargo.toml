@@ -3,10 +3,10 @@ resolver = "2"
 members = ["crates/app", "crates/term", "crates/core", "crates/claude", "crates/codex"]
 
 [workspace.package]
-version = "1.8.0"
+version = "1.9.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-rust-version = "1.90"
+rust-version = "1.95"
 
 [workspace.dependencies]
 giverny-term = { path = "crates/term" }
@@ -22,8 +22,8 @@ polling = "3"
 # ui
 # Both renderers are compiled in: wgpu for anything modern, OpenGL for the
 # machines it cannot serve (see `pick_renderer`).
-eframe = { version = "0.35", features = ["wgpu", "glow", "x11", "wayland"] }
-egui = "0.35"
+eframe = { version = "0.38", features = ["wgpu", "glow", "x11", "wayland"] }
+egui = "0.38"
 
 # text
 swash = "0.2"

@@ -1,4 +1,5 @@
-use std::time::{Duration, Instant};
+use core::time::Duration;
+use std::time::Instant;
 
 use winit::{
     application::ApplicationHandler,
@@ -13,7 +14,7 @@ use crate::{
     Result, epi,
     native::{
         event_loop_context,
-        winit_integration::{EventResult, is_invisible_or_minimized},
+        winit_integration::{EventResult, PassMode, is_invisible_or_minimized},
     },
 };
 
@@ -24,6 +25,15 @@ use crate::{
 /// processing viewport commands like `Visible(true)`.
 /// See <https://github.com/emilk/egui/issues/7776>.
 const INVISIBLE_WINDOW_REPAINT_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How long to wait for a requested `RedrawRequested` before running the app logic anyway.
+///
+/// On Wayland, `RedrawRequested` waits for the compositor's frame callback, and compositors
+/// may withhold those from a window that isn't shown (e.g. one covered by a fullscreen window),
+/// without telling us that it is occluded. Nothing we paint would be shown, and presenting could
+/// block, so until the compositor asks for a frame again we only run [`crate::App::logic`].
+/// See <https://github.com/emilk/egui/issues/5136>.
+const MISSED_REDRAW_TIMEOUT: Duration = Duration::from_millis(250);
 
 // ----------------------------------------------------------------------------
 fn create_event_loop(native_options: &mut epi::NativeOptions) -> Result<EventLoop<UserEvent>> {
@@ -41,7 +51,7 @@ fn create_event_loop(native_options: &mut epi::NativeOptions) -> Result<EventLoo
             ))
         })?);
 
-    if let Some(hook) = std::mem::take(&mut native_options.event_loop_builder) {
+    if let Some(hook) = core::mem::take(&mut native_options.event_loop_builder) {
         hook(&mut builder);
     }
 
@@ -58,7 +68,7 @@ fn with_event_loop<R>(
     mut native_options: epi::NativeOptions,
     f: impl FnOnce(&mut EventLoop<UserEvent>, epi::NativeOptions) -> R,
 ) -> Result<R> {
-    thread_local!(static EVENT_LOOP: std::cell::RefCell<Option<EventLoop<UserEvent>>> = const { std::cell::RefCell::new(None) });
+    thread_local!(static EVENT_LOOP: core::cell::RefCell<Option<EventLoop<UserEvent>>> = const { core::cell::RefCell::new(None) });
 
     EVENT_LOOP.with(|event_loop| {
         // Since we want to reference NativeOptions when creating the EventLoop we can't
@@ -78,18 +88,28 @@ fn with_event_loop<R>(
 /// some events, but otherwise forwards events to the [`WinitApp`].
 struct WinitAppWrapper<T: WinitApp> {
     windows_next_repaint_times: HashMap<WindowId, Instant>,
+
+    /// Windows we asked to redraw, and when to give up waiting for their `RedrawRequested`.
+    windows_redraw_deadlines: HashMap<WindowId, Instant>,
+
     winit_app: T,
     return_result: Result<(), crate::Error>,
     run_and_return: bool,
+
+    /// See [`epi::NativeOptions::dispatch_timers_before_paint`].
+    #[cfg_attr(not(target_os = "windows"), expect(dead_code))]
+    dispatch_timers_before_paint: bool,
 }
 
 impl<T: WinitApp> WinitAppWrapper<T> {
-    fn new(winit_app: T, run_and_return: bool) -> Self {
+    fn new(winit_app: T, run_and_return: bool, dispatch_timers_before_paint: bool) -> Self {
         Self {
             windows_next_repaint_times: HashMap::default(),
+            windows_redraw_deadlines: HashMap::default(),
             winit_app,
             return_result: Ok(()),
             run_and_return,
+            dispatch_timers_before_paint,
         }
     }
 
@@ -113,7 +133,9 @@ impl<T: WinitApp> WinitAppWrapper<T> {
                 .insert(window_id, Instant::now());
 
             // Fix flickering on Windows, see https://github.com/emilk/egui/pull/2280
-            event_result = self.winit_app.run_ui_and_paint(event_loop, window_id);
+            event_result = self
+                .winit_app
+                .run_ui_and_paint(event_loop, window_id, PassMode::Full);
         }
 
         let combined_result = event_result.map(|event_result| match event_result {
@@ -122,13 +144,13 @@ impl<T: WinitApp> WinitAppWrapper<T> {
                 event_result
             }
             EventResult::RepaintNow(window_id) => {
-                log::trace!("RepaintNow of {window_id:?}",);
+                log::trace!("RepaintNow of {window_id:?}");
                 self.windows_next_repaint_times
                     .insert(window_id, Instant::now());
                 event_result
             }
             EventResult::RepaintNext(window_id) => {
-                log::trace!("RepaintNext of {window_id:?}",);
+                log::trace!("RepaintNext of {window_id:?}");
                 self.windows_next_repaint_times
                     .insert(window_id, Instant::now());
                 event_result
@@ -206,13 +228,16 @@ impl<T: WinitApp> WinitAppWrapper<T> {
                         invisible_window_ids.push(*window_id);
                     } else {
                         log::trace!("request_redraw for {window_id:?}");
-                        // Giverny: backported from eframe 0.38 (egui#8326).
-                        // `request_redraw` wakes the event loop by itself, and
-                        // on Wayland `RedrawRequested` waits for the
-                        // compositor's frame callback, which KWin withholds
-                        // from a minimized window. Polling until it came
-                        // busy-looped a whole core.
+                        // Don't switch to `ControlFlow::Poll` here. `request_redraw`
+                        // is enough to wake the event loop, and on Wayland the
+                        // `RedrawRequested` event is only delivered once the
+                        // compositor sends a frame callback. Polling in the meantime
+                        // busy-loops a whole CPU core.
+                        // See https://github.com/emilk/egui/issues/8326.
                         window.request_redraw();
+                        self.windows_redraw_deadlines
+                            .entry(*window_id)
+                            .or_insert(now + MISSED_REDRAW_TIMEOUT);
                     }
                 } else {
                     log::trace!("No window found for {window_id:?}");
@@ -224,7 +249,9 @@ impl<T: WinitApp> WinitAppWrapper<T> {
         // RedrawRequested events on Windows. This ensures that viewport
         // commands like Visible(true) are still processed.
         for window_id in &invisible_window_ids {
-            let event_result = self.winit_app.run_ui_and_paint(event_loop, *window_id);
+            let event_result =
+                self.winit_app
+                    .run_ui_and_paint(event_loop, *window_id, PassMode::Full);
             self.handle_event_result(event_loop, event_result);
         }
 
@@ -241,10 +268,37 @@ impl<T: WinitApp> WinitAppWrapper<T> {
             }
         }
 
-        // Giverny: backported from eframe 0.38 (egui#8326). Always set a
-        // sleeping control flow: a `WaitUntil` left over from a repaint that
-        // has been consumed would otherwise keep its past deadline and spin.
-        let next_repaint_time = self.windows_next_repaint_times.values().min().copied();
+        // Keep the app logic running for windows whose `RedrawRequested` is overdue,
+        // e.g. because the compositor withholds frame callbacks from a hidden window.
+        let overdue_window_ids: Vec<WindowId> = self
+            .windows_redraw_deadlines
+            .iter()
+            .filter(|(_, deadline)| **deadline <= now)
+            .map(|(window_id, _)| *window_id)
+            .collect();
+        for window_id in overdue_window_ids {
+            // `handle_event_result` re-enters `check_redraw_requests`, which may already
+            // have handled this window, so only run it if the deadline is still there:
+            if self.windows_redraw_deadlines.remove(&window_id).is_some() {
+                log::trace!("RedrawRequested is overdue for {window_id:?}: running logic only");
+                let event_result =
+                    self.winit_app
+                        .run_ui_and_paint(event_loop, window_id, PassMode::LogicOnly);
+                self.handle_event_result(event_loop, event_result);
+            }
+        }
+
+        // Always set an explicit, sleeping control flow. Previously we only set
+        // `WaitUntil` when a repaint was already scheduled, which meant that a
+        // `ControlFlow::Poll` set earlier was never undone once the last timed
+        // repaint had been consumed, leaving the loop spinning.
+        // See https://github.com/emilk/egui/issues/8326.
+        let next_repaint_time = core::iter::chain(
+            self.windows_next_repaint_times.values(),
+            self.windows_redraw_deadlines.values(),
+        )
+        .min()
+        .copied();
         event_loop.set_control_flow(match next_repaint_time {
             Some(next_repaint_time) => ControlFlow::WaitUntil(next_repaint_time),
             None => ControlFlow::Wait,
@@ -354,7 +408,13 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
             log::trace!("Woke up to check next_repaint_time");
         }
 
-        self.check_redraw_requests(event_loop);
+        // `check_redraw_requests` runs the app directly for invisible, minimized and overdue
+        // windows, so the event loop must be current: an immediate viewport the app opens in that
+        // pass needs it to create its window (without it the viewport's callback never runs and
+        // `show_viewport_immediate` panics).
+        event_loop_context::with_event_loop_context(event_loop, move || {
+            self.check_redraw_requests(event_loop);
+        });
     }
 
     fn window_event(
@@ -365,11 +425,21 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
     ) {
         profiling::function_scope!(egui_winit::short_window_event_description(&event));
 
+        // TODO(rust-windowing/winit#4859): remove once we are on a winit with that fix.
+        #[cfg(target_os = "windows")]
+        if self.dispatch_timers_before_paint
+            && matches!(event, winit::event::WindowEvent::RedrawRequested)
+        {
+            dispatch_due_timers();
+        }
+
         // Nb: Make sure this guard is dropped after this function returns.
         event_loop_context::with_event_loop_context(event_loop, move || {
             let event_result = match event {
                 winit::event::WindowEvent::RedrawRequested => {
-                    self.winit_app.run_ui_and_paint(event_loop, window_id)
+                    self.windows_redraw_deadlines.remove(&window_id);
+                    self.winit_app
+                        .run_ui_and_paint(event_loop, window_id, PassMode::Full)
                 }
                 _ => self.winit_app.window_event(event_loop, window_id, event),
             };
@@ -379,23 +449,76 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
     }
 }
 
+/// Run any win32 timers (`WM_TIMER`) that are due.
+///
+/// Windows generates the inertia of a precision touchpad flick from such a timer, running on our
+/// thread. But `WM_TIMER` has lower priority than `WM_PAINT`, so for as long as we repaint
+/// continuously, the timer starves. Since scrolling makes us repaint continuously, the inertia
+/// would stall right after the fingers leave the touchpad, and then, once egui had gone idle,
+/// arrive all at once as one huge mouse wheel event.
+///
+/// So we need to call this before each repaint.
+/// See <https://github.com/emilk/egui/issues/4350>.
+///
+/// TODO(rust-windowing/winit#4859): remove once we are on a winit with that fix.
+#[cfg(target_os = "windows")]
+fn dispatch_due_timers() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, MSG, PM_QS_POSTMESSAGE, PM_REMOVE, PeekMessageW, WM_TIMER,
+    };
+
+    profiling::function_scope!();
+
+    /// Don't let a misbehaving timer stop us from painting.
+    const MAX_TIMERS: usize = 16;
+
+    for _ in 0..MAX_TIMERS {
+        let mut msg = MSG::default();
+
+        // `PM_QS_POSTMESSAGE` includes timers, but excludes messages sent from other threads.
+        let flags = PM_REMOVE | PM_QS_POSTMESSAGE;
+
+        // The touchpad timer doesn't belong to any window, yet filtering on that
+        // (passing -1 for the window) does not find it. So we run the timers of all windows.
+        let any_window = core::ptr::null_mut();
+
+        // SAFETY: `msg` is a valid out-pointer, and we are on the thread running the event loop.
+        // If a timer causes new window events, winit will buffer them until we are done.
+        #[expect(unsafe_code)]
+        unsafe {
+            if PeekMessageW(&raw mut msg, any_window, WM_TIMER, WM_TIMER, flags) == 0 {
+                break;
+            }
+            DispatchMessageW(&raw const msg);
+        }
+    }
+}
+
 #[cfg(not(target_os = "ios"))]
-fn run_and_return(event_loop: &mut EventLoop<UserEvent>, winit_app: impl WinitApp) -> Result {
+fn run_and_return(
+    event_loop: &mut EventLoop<UserEvent>,
+    winit_app: impl WinitApp,
+    dispatch_timers_before_paint: bool,
+) -> Result {
     use winit::platform::run_on_demand::EventLoopExtRunOnDemand as _;
 
     log::trace!("Entering the winit event loop (run_app_on_demand)…");
 
-    let mut app = WinitAppWrapper::new(winit_app, true);
+    let mut app = WinitAppWrapper::new(winit_app, true, dispatch_timers_before_paint);
     event_loop.run_app_on_demand(&mut app)?;
     log::debug!("eframe window closed");
     app.return_result
 }
 
-fn run_and_exit(event_loop: EventLoop<UserEvent>, winit_app: impl WinitApp) -> Result {
+fn run_and_exit(
+    event_loop: EventLoop<UserEvent>,
+    winit_app: impl WinitApp,
+    dispatch_timers_before_paint: bool,
+) -> Result {
     log::trace!("Entering the winit event loop (run_app)…");
 
     // When to repaint what window
-    let mut app = WinitAppWrapper::new(winit_app, false);
+    let mut app = WinitAppWrapper::new(winit_app, false, dispatch_timers_before_paint);
     event_loop.run_app(&mut app)?;
 
     log::debug!("winit event loop unexpectedly returned");
@@ -413,19 +536,21 @@ pub fn run_glow(
 ) -> Result {
     use super::glow_integration::GlowWinitApp;
 
+    let dispatch_timers_before_paint = native_options.dispatch_timers_before_paint;
+
     #[cfg(not(target_os = "ios"))]
     if native_options.run_and_return {
         return with_event_loop(native_options, |event_loop, native_options| {
             let glow_eframe =
                 GlowWinitApp::new(event_loop, app_name, native_options, egui_ctx, app_creator);
-            run_and_return(event_loop, glow_eframe)
+            run_and_return(event_loop, glow_eframe, dispatch_timers_before_paint)
         })?;
     }
 
     let event_loop = create_event_loop(&mut native_options)?;
     let glow_eframe =
         GlowWinitApp::new(&event_loop, app_name, native_options, egui_ctx, app_creator);
-    run_and_exit(event_loop, glow_eframe)
+    run_and_exit(event_loop, glow_eframe, dispatch_timers_before_paint)
 }
 
 #[cfg(feature = "glow")]
@@ -437,8 +562,9 @@ pub fn create_glow<'a>(
 ) -> impl ApplicationHandler<UserEvent> + 'a {
     use super::glow_integration::GlowWinitApp;
 
+    let dispatch_timers_before_paint = native_options.dispatch_timers_before_paint;
     let glow_eframe = GlowWinitApp::new(event_loop, app_name, native_options, None, app_creator);
-    WinitAppWrapper::new(glow_eframe, true)
+    WinitAppWrapper::new(glow_eframe, true, dispatch_timers_before_paint)
 }
 
 // ----------------------------------------------------------------------------
@@ -452,19 +578,21 @@ pub fn run_wgpu(
 ) -> Result {
     use super::wgpu_integration::WgpuWinitApp;
 
+    let dispatch_timers_before_paint = native_options.dispatch_timers_before_paint;
+
     #[cfg(not(target_os = "ios"))]
     if native_options.run_and_return {
         return with_event_loop(native_options, |event_loop, native_options| {
             let wgpu_eframe =
                 WgpuWinitApp::new(event_loop, app_name, native_options, egui_ctx, app_creator);
-            run_and_return(event_loop, wgpu_eframe)
+            run_and_return(event_loop, wgpu_eframe, dispatch_timers_before_paint)
         })?;
     }
 
     let event_loop = create_event_loop(&mut native_options)?;
     let wgpu_eframe =
         WgpuWinitApp::new(&event_loop, app_name, native_options, egui_ctx, app_creator);
-    run_and_exit(event_loop, wgpu_eframe)
+    run_and_exit(event_loop, wgpu_eframe, dispatch_timers_before_paint)
 }
 
 #[cfg(feature = "wgpu_no_default_features")]
@@ -476,8 +604,9 @@ pub fn create_wgpu<'a>(
 ) -> impl ApplicationHandler<UserEvent> + 'a {
     use super::wgpu_integration::WgpuWinitApp;
 
+    let dispatch_timers_before_paint = native_options.dispatch_timers_before_paint;
     let wgpu_eframe = WgpuWinitApp::new(event_loop, app_name, native_options, None, app_creator);
-    WinitAppWrapper::new(wgpu_eframe, true)
+    WinitAppWrapper::new(wgpu_eframe, true, dispatch_timers_before_paint)
 }
 
 // ----------------------------------------------------------------------------
@@ -559,7 +688,7 @@ impl<'a> EframeWinitApplication<'a> {
     pub fn pump_eframe_app(
         &mut self,
         event_loop: &mut EventLoop<UserEvent>,
-        timeout: Option<std::time::Duration>,
+        timeout: Option<core::time::Duration>,
     ) -> EframePumpStatus {
         use winit::platform::pump_events::{EventLoopExtPumpEvents as _, PumpStatus};
 
@@ -574,6 +703,7 @@ impl<'a> EframeWinitApplication<'a> {
 ///
 /// The result of [`EframeWinitApplication::pump_eframe_app`].
 #[cfg(not(target_os = "ios"))]
+#[derive(Clone, Copy)]
 pub enum EframePumpStatus {
     /// The final state of the [`ControlFlow`] after all events have been dispatched
     ///

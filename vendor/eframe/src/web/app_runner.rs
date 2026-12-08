@@ -1,17 +1,21 @@
 use std::sync::Arc;
 
-use egui::{TexturesDelta, UserData, ViewportCommand};
+use egui::{ScreenshotCallback, TexturesDelta, ViewportCommand};
 
 use crate::{App, epi, web::web_painter::WebPainter};
 
-use super::{NeedRepaint, now_sec, text_agent::TextAgent};
+use super::{NeedRepaint, embedded_views::WebEmbeddedViews, now_sec, text_agent::TextAgent};
 
-pub struct AppRunner {
+pub(crate) struct AppRunner {
     #[allow(clippy::allow_attributes, dead_code)]
     pub(crate) web_options: crate::WebOptions,
     pub(crate) frame: epi::Frame,
     egui_ctx: egui::Context,
     painter: Box<dyn WebPainter>,
+
+    /// The container of the views below the canvas, and the routing of the pointer input between
+    /// them and the canvas.
+    pub(crate) web_embedded_views: WebEmbeddedViews,
     pub(crate) input: super::WebInput,
     app: Box<dyn epi::App>,
     pub(crate) needs_repaint: Arc<NeedRepaint>,
@@ -20,7 +24,7 @@ pub struct AppRunner {
 
     // If not empty, the painter should capture n frames from now.
     // zero means capture the exact next frame.
-    screenshot_commands_with_frame_delay: Vec<(UserData, usize)>,
+    screenshot_commands_with_frame_delay: Vec<(ScreenshotCallback, usize)>,
 
     // Output for the last run:
     textures_delta: TexturesDelta,
@@ -47,6 +51,7 @@ impl AppRunner {
         text_agent: TextAgent,
     ) -> Result<Self, String> {
         let egui_ctx = egui::Context::default();
+        egui_ctx.add_glyph_rasterizer(super::canvas_glyphs::glyph_rasterizer());
 
         #[allow(clippy::allow_attributes, unused_assignments)]
         #[cfg(feature = "glow")]
@@ -113,10 +118,14 @@ impl AppRunner {
             i.pixels_per_point = super::native_pixels_per_point();
         });
 
+        let web_embedded_views = WebEmbeddedViews::new(painter.canvas().clone());
+        let embedded_views = crate::EmbeddedViews::new(painter.canvas().clone());
+
         let cc = epi::CreationContext {
             egui_ctx: egui_ctx.clone(),
             integration_info: info.clone(),
             storage: Some(&storage),
+            embedded_views: embedded_views.clone(),
 
             #[cfg(feature = "glow")]
             gl: gl.clone(),
@@ -137,7 +146,15 @@ impl AppRunner {
             gl,
 
             #[cfg(feature = "wgpu_no_default_features")]
+            // We only care about the surface config if we are using wgpu
+            wgpu_surface_config: wgpu_render_state
+                .is_some()
+                .then_some(web_options.wgpu_options.surface),
+
+            #[cfg(feature = "wgpu_no_default_features")]
             wgpu_render_state,
+
+            embedded_views,
         };
 
         let needs_repaint: Arc<NeedRepaint> = Arc::new(NeedRepaint::new(web_options.max_fps));
@@ -153,6 +170,7 @@ impl AppRunner {
             frame,
             egui_ctx,
             painter,
+            web_embedded_views,
             input: Default::default(),
             app,
             needs_repaint,
@@ -214,6 +232,7 @@ impl AppRunner {
 
     pub fn destroy(mut self) {
         log::debug!("Destroying AppRunner");
+        self.egui_ctx.on_exit();
         self.painter.destroy();
     }
 
@@ -223,8 +242,26 @@ impl AppRunner {
 
     /// Does the eframe app have focus?
     ///
-    /// Technically: does either the canvas or the [`TextAgent`] have focus?
+    /// Technically: does the canvas, the [`TextAgent`] or one of the embedded views below the
+    /// canvas have focus? The embedded views also count, so that
+    /// [`egui::Response::has_focus`] works on them.
     pub fn has_focus(&self) -> bool {
+        self.egui_has_focus() || self.web_embedded_views.has_focus()
+    }
+
+    /// Is egui's keyboard focus on the widget of an embedded view below the canvas?
+    pub fn egui_focus_is_on_embedded_view(&self) -> bool {
+        self.egui_ctx
+            .memory(|memory| memory.focused())
+            .is_some_and(|id| self.web_embedded_views.is_view_below(id))
+    }
+
+    /// Does egui itself have focus, that is the canvas or the [`TextAgent`]?
+    ///
+    /// Unlike [`Self::has_focus`], this is `false` while an embedded view has the focus. Then the
+    /// keyboard and the clipboard belong to the view, and eframe must neither take the focus
+    /// from it nor handle the events it gets.
+    pub fn egui_has_focus(&self) -> bool {
         let window = web_sys::window().unwrap();
         let document = window.document().unwrap();
         if document.hidden() {
@@ -254,8 +291,6 @@ impl AppRunner {
     pub fn logic(&mut self) {
         // We sometimes miss blur/focus events due to the text agent, so let's just poll each frame:
         self.update_focus();
-        // We might have received a screenshot
-        self.painter.handle_screenshots(&mut self.input.raw.events);
 
         let canvas_size = super::canvas_size_in_points(self.canvas(), self.egui_ctx());
         let mut raw_input = self.input.new_frame(canvas_size);
@@ -280,59 +315,100 @@ impl AppRunner {
             .and_then(|v| v.visible())
             .unwrap_or(true);
 
-        let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
-            self.app.logic(ui.ctx(), &mut self.frame);
-
-            if is_visible {
-                self.app.ui(ui, &mut self.frame);
-            }
-        });
-        let egui::FullOutput {
-            platform_output,
-            textures_delta,
-            shapes,
-            pixels_per_point,
-            viewport_output,
-        } = full_output;
-
-        if viewport_output.len() > 1 {
-            log::warn!("Multiple viewports not yet supported on the web");
-        }
-        for (_viewport_id, viewport_output) in viewport_output {
-            for command in viewport_output.commands {
-                match command {
-                    ViewportCommand::Screenshot(user_data) => {
-                        self.screenshot_commands_with_frame_delay
-                            .push((user_data, 1));
-                    }
-                    _ => {
-                        // TODO(emilk): handle some of the commands
-                        log::warn!(
-                            "Unhandled egui viewport command: {command:?} - not implemented in web backend"
-                        );
-                    }
-                }
-            }
-        }
-
-        self.handle_platform_output(platform_output);
         if is_visible {
+            let mut full_output = self.egui_ctx.run_ui(raw_input, |ui| {
+                self.app.logic(ui.ctx(), &mut self.frame);
+                self.app.ui(ui, &mut self.frame);
+            });
+            self.app.output_hook(&self.egui_ctx, &mut full_output);
+            let egui::FullOutput {
+                platform_output,
+                textures_delta,
+                shapes,
+                pixels_per_point,
+                viewport_output,
+            } = full_output;
+
+            self.web_embedded_views
+                .route_input(&self.egui_ctx, &platform_output.embedded_views);
+            // The views show through the canvas. It stays transparent once it is: a view that
+            // was shown is likely shown again, and each switch reconfigures the surface.
+            if self.web_embedded_views.shows_views_below() {
+                self.painter.set_transparent(true);
+            }
+            // A view that is hidden or removed while it has the focus leaves the focus on the
+            // document's body, where no key reaches egui.
+            if self.web_embedded_views.lost_focus_with_its_view() {
+                super::focus_without_scroll(self.canvas()).ok();
+            }
+
+            if viewport_output.len() > 1 {
+                log::warn!("Multiple viewports not yet supported on the web");
+            }
+            self.handle_viewport_commands(
+                viewport_output
+                    .into_values()
+                    .flat_map(|viewport_output| viewport_output.commands),
+            );
+
+            self.handle_platform_output(platform_output);
             self.textures_delta.append(textures_delta);
             self.clipped_primitives = Some(self.egui_ctx.tessellate(shapes, pixels_per_point));
+        } else {
+            // The tab is hidden, so we run no egui pass at all.
+            // That way all ui state is left untouched, and is still there
+            // when the tab is shown again.
+
+            let egui::LogicOutput {
+                platform_output,
+                viewport_commands,
+            } = self.egui_ctx.run_logic(&raw_input, |ctx| {
+                self.app.logic(ctx, &mut self.frame);
+            });
+
+            // No pass consumed the input, so save it for the next one:
+            self.input.raw.append(raw_input);
+
+            self.handle_viewport_commands(viewport_commands.into_values().flatten());
+            self.handle_platform_output(platform_output);
+        }
+    }
+
+    fn handle_viewport_commands(&mut self, commands: impl Iterator<Item = ViewportCommand>) {
+        for command in commands {
+            match command {
+                ViewportCommand::Screenshot(callback) => {
+                    self.screenshot_commands_with_frame_delay
+                        .push((callback, 1));
+                }
+                ViewportCommand::SetTheme(_) => {
+                    // Web has no window decorations to theme, egui visuals follow the configured theme.
+                }
+                ViewportCommand::RequestUserAttention(_) => {
+                    log::info!(
+                        "`ViewportCommand::RequestUserAttention` is not supported on web. The request will be ignored."
+                    );
+                }
+                _ => {
+                    // TODO(emilk): handle some of the commands
+                    log::warn!(
+                        "Unhandled egui viewport command: {command:?} - not implemented in web backend"
+                    );
+                }
+            }
         }
     }
 
     /// Paint the results of the last call to [`Self::logic`].
     pub fn paint(&mut self) {
-        let textures_delta = std::mem::take(&mut self.textures_delta);
-        let clipped_primitives = std::mem::take(&mut self.clipped_primitives);
+        let clipped_primitives = core::mem::take(&mut self.clipped_primitives);
 
         if let Some(clipped_primitives) = clipped_primitives {
             let mut screenshot_commands = vec![];
             self.screenshot_commands_with_frame_delay
-                .retain_mut(|(user_data, frame_delay)| {
+                .retain_mut(|(callback, frame_delay)| {
                     if *frame_delay == 0 {
-                        screenshot_commands.push(user_data.clone());
+                        screenshot_commands.push(callback.clone());
                         false
                     } else {
                         *frame_delay -= 1;
@@ -347,7 +423,7 @@ impl AppRunner {
                 self.app.clear_color(&self.egui_ctx.global_style().visuals),
                 &clipped_primitives,
                 self.egui_ctx.pixels_per_point(),
-                &textures_delta,
+                &mut self.textures_delta,
                 screenshot_commands,
             ) {
                 log::error!("Failed to paint: {}", super::string_from_js_value(&err));
@@ -375,6 +451,7 @@ impl AppRunner {
             accesskit_update: _,        // not currently implemented
             num_completed_passes: _,    // handled by `Context::run`
             request_discard_reasons: _, // handled by `Context::run`
+            embedded_views: _,          // handled by `WebEmbeddedViews::route_input` in `logic`
         } = platform_output;
 
         for command in commands {
@@ -382,6 +459,7 @@ impl AppRunner {
                 egui::OutputCommand::CopyText(text) => {
                     super::set_clipboard_text(&text);
                 }
+                egui::OutputCommand::TextSelectionSettled(_) => {} // No PRIMARY selection on web
                 egui::OutputCommand::CopyImage(image) => {
                     super::set_clipboard_image(&image);
                 }
@@ -392,22 +470,34 @@ impl AppRunner {
         }
 
         super::set_cursor_icon(self.canvas(), cursor_icon);
+        // While embedded views below the canvas are shown, the input element handles pointer events
+        // wherever egui takes the input, so it shows egui's cursor. It is clipped where a view
+        // takes the input: there the pointer is over the view's own element, and the browser
+        // shows that element's cursor, not egui's.
+        if let Some(input_element) = self.web_embedded_views.input_element() {
+            super::set_cursor_icon(input_element, cursor_icon);
+        }
 
-        if self.has_focus() {
-            // The eframe app has focus.
-            if ime.is_some() {
+        // Not while an embedded view has the focus: the view keeps it until egui moves its focus
+        // on, see `Self::has_focus`.
+        if self.egui_has_focus() {
+            // egui has focus.
+            if let Some(ime) = ime {
+                if ime.should_interrupt_composition {
+                    self.text_agent.interrupt_ime_composition();
+                }
                 // We are editing text: give the focus to the text agent.
                 self.text_agent.focus();
             } else {
                 // We are not editing text - give the focus to the canvas.
                 self.text_agent.blur();
-                self.canvas().focus().ok();
+                super::focus_without_scroll(self.canvas()).ok();
             }
         }
 
         if let Err(err) = self
             .text_agent
-            .move_to(ime, self.canvas(), self.egui_ctx.zoom_factor())
+            .update(ime, self.canvas(), self.egui_ctx.zoom_factor())
         {
             log::error!(
                 "failed to update text agent position: {}",

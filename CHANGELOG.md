@@ -7,10 +7,6 @@
   shows its last screen grayed with a "resume session" button (or Enter).
   Right-click a tab to park it, or "park all idle". After a restart every
   agent tab starts parked, so nothing runs until you open it.
-- **Idle means idle on KDE Plasma.** With an input method running, such as
-  Plasma's on-screen keyboard, a focused window redrew 60 times a second and
-  kept a CPU core busy while nothing changed. Fixed.
-- **A minimized window no longer keeps a CPU core busy** on Wayland.
 - **New settings.** `behavior.resume = "focus"` resumes a parked tab as soon
   as you open it, and `"off"` never does; it replaces
   `behavior.restore_claude`. `behavior.park_after_minutes` parks tabs left
@@ -29,9 +25,6 @@
 - **Settings is a button at the foot of the rail.** `Ctrl+,` still opens it.
 - **egui 0.38.** Slightly rounder buttons and roomier lists. Building from
   source needs Rust 1.95 or later.
-- **Fonts on stock Fedora and KDE.** Giverny no longer fails to start
-  without its usual monospace fonts, and Claude Code's spinner draws without
-  DejaVu.
 - **Codex usage keeps updating after a Node upgrade** with nvm, inside WSL
   too.
 

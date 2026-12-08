@@ -24,6 +24,14 @@
   opacity. The blur is the desktop's: KDE Plasma (Wayland and X11), macOS,
   and Wayland desktops with the standard background-effect protocol do it;
   GNOME and Windows ignore the setting. It changes live, in every window.
+- **A usage refresh no longer leaves an empty Claude session behind.**
+  Giverny asked Claude Code for each account's numbers with
+  `claude -p /usage`, and each run was saved as a session of its own: with
+  the default 10 minutes, over a hundred a day per account, all of them in
+  `claude --resume`. Runs are now not saved, where Claude Code supports it.
+  And Claude Code 2.1 no longer fetches the numbers for `-p /usage` at all,
+  so an account whose numbers a run does not move is no longer asked again
+  every few minutes; the refresh button in the rail still asks.
 - **Copy a prompt you sent.** Each prompt in a Claude Code or Codex
   conversation on screen gets a small copy button at the right end of its
   first row. It copies the prompt as you sent it, with a paste the agent

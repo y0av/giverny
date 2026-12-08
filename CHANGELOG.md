@@ -2,75 +2,38 @@
 
 ## v1.9.0 — 2026-12-08
 
-- **Parked tabs: idle conversations stop holding memory.** An idle Claude
-  Code or Codex holds a few hundred MB for as long as its tab is open. A
-  parked tab closes its agent, keeps the conversation, and shows the last
-  screen it drew, grayed, with a "resume session" button under it (Enter
-  works too). Right-click a tab to park it, or "park all idle" for every
-  tab at rest and out of sight. Every agent tab now starts parked after a
-  restart, so nothing runs until you open it. Parked tabs, and restored
-  shells not started yet, are gray in the rail.
-- **New settings: `behavior.resume` and `behavior.park_after_minutes`.**
-  `resume = "focus"` resumes a parked tab as soon as you open it, as
-  restored tabs did before; `"off"` never resumes and starts a plain shell.
-  `park_after_minutes` parks a tab idle that long out of sight, and is off
-  (0) by default. A tab is never parked by itself while its agent works,
-  waits on you, runs something in the background, has text typed since its
-  last turn, or was started with flags a resume would drop. They replace
-  `behavior.restore_claude`, which Giverny never read for Claude.
-- **New setting: `window.blur`, frosted glass behind a see-through
-  window.** With `window.opacity` below 1.0, the desktop blurs what shows
-  through instead of showing it sharp, which keeps text readable at lower
-  opacity. The blur is the desktop's: KDE Plasma (Wayland and X11), macOS,
-  and Wayland desktops with the standard background-effect protocol do it;
-  GNOME and Windows ignore the setting. It changes live, in every window.
-- **A usage refresh no longer leaves an empty Claude session behind.**
-  Giverny asked Claude Code for each account's numbers with
-  `claude -p /usage`, and each run was saved as a session of its own: with
-  the default 10 minutes, over a hundred a day per account, all of them in
-  `claude --resume`. Runs are now not saved, where Claude Code supports it.
-  And Claude Code 2.1 no longer fetches the numbers for `-p /usage` at all,
-  so an account whose numbers a run does not move is no longer asked again
-  every few minutes; the refresh button in the rail still asks.
-- **Copy a prompt you sent.** Each prompt in a Claude Code or Codex
-  conversation on screen gets a small copy button at the right end of its
-  first row. It copies the prompt as you sent it, with a paste the agent
-  shows as `[Pasted text #1 +40 lines]` in full and your own line breaks,
-  not the screen's wrapping. When Giverny cannot tell which prompt a row
-  is, the button copies what the screen shows, and says so. The pinned
-  prompt bar at the top of a Claude tab has one too.
-- **Settings has its own row at the foot of the rail.** The way in was a
-  small gear in the accounts heading, easy to miss and easy to read as the
-  accounts' own settings. `Ctrl+,` still opens it.
-- **egui 0.38.** The UI toolkit moves up three releases. Buttons and
-  selections are a little rounder and lists a little roomier; scroll areas
-  rubber-band at their ends. The busy-loop fix Giverny carried for a
-  minimized window is now upstream, and so is the end of the input-method
-  echo. Building from source needs Rust 1.95 or later.
-- **Idle means idle again on KDE Plasma.** With an input method running, such
-  as Plasma's on-screen keyboard, a focused Giverny window drew 60 frames a
-  second and kept a CPU core busy while nothing on screen changed. Each
-  cursor position Giverny gave the input method came back as an empty
-  composition event, and that event asked for the next frame. Giverny now
-  ignores the echo.
-- **A minimized window no longer keeps a core busy.** On Wayland, Giverny
-  waited for a frame the compositor never sends to a minimized window by
-  polling, flat out, until the window came back. It now sleeps until then,
-  with a fix backported from eframe 0.38.
-- **Starts on stock Fedora and KDE.** With none of the monospace fonts it
-  looked for, Giverny panicked at launch. It now also tries Hack, Noto Sans
-  Mono, Liberation Mono, Adwaita Mono and the FiraCode Nerd Font names, and
-  failing all of them uses any monospaced font installed.
-- **Claude Code's spinner draws on Fedora.** Without DejaVu, no fallback
-  font had braille, so the spinner had no glyph. Adwaita Mono and Noto Sans
-  Symbols 2 are now tried as fallbacks.
-- **Codex usage keeps updating after a Node upgrade.** Launched from the
-  desktop, Giverny could not find a Codex installed through nvm, and a path
-  set in Settings broke when nvm removed that Node version: the meters froze
-  on the last reading. Giverny now looks on PATH and then in the usual
-  install folders, newest nvm version first, and uses that when the
-  configured path no longer exists. Inside WSL it also asks an interactive
-  bash, where nvm adds itself.
+- **Parked tabs free memory.** An idle Claude Code or Codex holds a few
+  hundred MB. Parking a tab closes the agent, keeps the conversation, and
+  shows its last screen grayed with a "resume session" button (or Enter).
+  Right-click a tab to park it, or "park all idle". After a restart every
+  agent tab starts parked, so nothing runs until you open it.
+- **Idle means idle on KDE Plasma.** With an input method running, such as
+  Plasma's on-screen keyboard, a focused window redrew 60 times a second and
+  kept a CPU core busy while nothing changed. Fixed.
+- **A minimized window no longer keeps a CPU core busy** on Wayland.
+- **New settings.** `behavior.resume = "focus"` resumes a parked tab as soon
+  as you open it, and `"off"` never does; it replaces
+  `behavior.restore_claude`. `behavior.park_after_minutes` parks tabs left
+  idle out of sight; it is off by default, and never parks a tab that is
+  working, waiting on you or running something in the background.
+  `window.blur` puts frosted glass behind a see-through window on KDE Plasma
+  and macOS.
+- **Copy a prompt you sent.** Each prompt in a Claude Code or Codex tab, and
+  the pinned prompt bar, has a copy button. It copies the prompt as sent,
+  with pasted text in full.
+- **Usage refresh no longer fills `claude --resume`.** Each refresh was
+  saved as an empty Claude session, over a hundred a day per account.
+  Refreshes are no longer saved, and an account whose numbers Claude Code
+  2.1 will not refresh is no longer asked every few minutes. The refresh
+  button in the rail still asks.
+- **Settings is a button at the foot of the rail.** `Ctrl+,` still opens it.
+- **egui 0.38.** Slightly rounder buttons and roomier lists. Building from
+  source needs Rust 1.95 or later.
+- **Fonts on stock Fedora and KDE.** Giverny no longer fails to start
+  without its usual monospace fonts, and Claude Code's spinner draws without
+  DejaVu.
+- **Codex usage keeps updating after a Node upgrade** with nvm, inside WSL
+  too.
 
 ## v1.8.0 — 2026-11-17
 

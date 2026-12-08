@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.9.0 — 2026-12-08
 
 - **Parked tabs: idle conversations stop holding memory.** An idle Claude
   Code or Codex holds a few hundred MB for as long as its tab is open. A

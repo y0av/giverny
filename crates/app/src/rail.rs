@@ -2711,11 +2711,22 @@ fn usage_panel(app: &App, ui: &mut Ui, dim: Color32, actions: &mut Vec<Action>) 
         } else {
             "⟳".to_string()
         };
-        let refresh = ui.add(egui::Button::new(
-            egui::RichText::new(label)
-                .font(FontId::monospace(10.0))
-                .color(if spinning { c.accent } else { dim }),
-        ));
+        // Drawn like the settings button at the foot of the rail: a faint
+        // see-through fill and a thin outline, not egui's dark button.
+        let galley = ui.painter().layout_no_wrap(
+            label,
+            FontId::monospace(10.0),
+            if spinning { c.accent } else { dim },
+        );
+        let (rect, refresh) =
+            ui.allocate_exact_size(galley.size() + Vec2::new(12.0, 4.0), Sense::click());
+        let hovered = refresh.hovered();
+        let fill = Color32::from_rgba_unmultiplied(255, 255, 255, if hovered { 22 } else { 10 });
+        let stroke = c.dim.gamma_multiply(if hovered { 0.6 } else { 0.35 });
+        let p = ui.painter();
+        p.rect(rect, 4.0, fill, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+        p.galley(rect.center() - galley.size() / 2.0, galley, c.fg);
+        let refresh = refresh.on_hover_cursor(CursorIcon::PointingHand);
         if spinning {
             keep_spinning(ui, refresh.rect);
         }

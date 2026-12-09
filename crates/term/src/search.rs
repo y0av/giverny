@@ -191,10 +191,7 @@ pub fn target_at(text: &str, col: usize, cwd: &std::path::Path) -> Option<ClickT
         return Some(ClickTarget::Url(format!("https://{token}")));
     }
 
-    // path[:line[:col]]
-    let mut parts = token.split(':');
-    let raw_path = parts.next()?;
-    let line: Option<u32> = parts.next().and_then(|p| p.parse().ok());
+    let (raw_path, line) = split_line(token);
     let expanded = if let Some(rest) = raw_path.strip_prefix("~/") {
         dirs::home_dir()?.join(rest)
     } else {
@@ -210,6 +207,24 @@ pub fn target_at(text: &str, col: usize, cwd: &std::path::Path) -> Option<ClickT
     } else {
         None
     }
+}
+
+/// `path[:line[:col]]` → the path and the line. A Windows drive (`C:\`,
+/// `C:/`) belongs to the path: read as the start of the suffix, it cut
+/// `C:\Users\me\shot.png` down to `C`, and no Windows path was ever found.
+fn split_line(token: &str) -> (&str, Option<u32>) {
+    let b = token.as_bytes();
+    let drive =
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
+    let from = if drive { 2 } else { 0 };
+    let Some(colon) = token[from..].find(':').map(|i| from + i) else {
+        return (token, None);
+    };
+    let line = token[colon + 1..]
+        .split(':')
+        .next()
+        .and_then(|l| l.parse().ok());
+    (&token[..colon], line)
 }
 
 /// One actionable thing on a row: where it starts, how wide, and what it is.
@@ -353,6 +368,37 @@ mod tests {
         // Paths that do not exist are not click targets.
         assert_eq!(target_at("nope src/ghost.rs here", 8, &dir), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_line_suffix_is_split_off_but_a_drive_is_not() {
+        assert_eq!(split_line("src/main.rs:42"), ("src/main.rs", Some(42)));
+        assert_eq!(split_line("src/main.rs:42:7"), ("src/main.rs", Some(42)));
+        assert_eq!(split_line("src/main.rs"), ("src/main.rs", None));
+        assert_eq!(
+            split_line(r"C:\Users\me\shot.png"),
+            (r"C:\Users\me\shot.png", None)
+        );
+        assert_eq!(
+            split_line("C:/Users/me/main.rs:42:7"),
+            ("C:/Users/me/main.rs", Some(42))
+        );
+        assert_eq!(split_line(r"d:\a.rs:3"), (r"d:\a.rs", Some(3)));
+        // A letter and a colon alone are not a drive.
+        assert_eq!(split_line("a:b"), ("a", None));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_path_is_a_target() {
+        let file = std::env::temp_dir().join("giverny-drive-probe.png");
+        std::fs::write(&file, b"x").unwrap();
+        let text = format!("saved {} ok", file.display());
+        assert_eq!(
+            target_at(&text, 8, std::path::Path::new("/")),
+            Some(ClickTarget::File(file.clone(), None))
+        );
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]

@@ -25,6 +25,9 @@ regex-syntax = "0.8.11"
 dirs.workspace = true
 unicode-bidi = "0.3.18"
 png = "0.18.1"
+# Ctrl+hover previews of image paths (`preview.rs`). Already in the tree for
+# the clipboard (png); these add the other formats Claude prints paths to.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 base64 = "0.23.0"
 
 # Linux reads /proc directly; other platforms need sysinfo for process cwd.

@@ -265,7 +265,7 @@ fn clean_text(bytes: &[u8], cap: usize) -> String {
     out
 }
 
-fn percent_decode(bytes: &[u8]) -> Option<String> {
+pub(crate) fn percent_decode(bytes: &[u8]) -> Option<String> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {

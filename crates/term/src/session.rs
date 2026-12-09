@@ -813,7 +813,7 @@ fn push_color(out: &mut String, color: alacritty_terminal::vte::ansi::Color, is_
     }
 }
 
-fn local_hostname() -> Option<String> {
+pub(crate) fn local_hostname() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
         if let Ok(h) = std::fs::read_to_string("/proc/sys/kernel/hostname") {

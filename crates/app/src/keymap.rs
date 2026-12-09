@@ -137,6 +137,11 @@ pub const BINDINGS: &[Binding] = &[
         scope: Scope::Terminal,
     },
     Binding {
+        chord: "Ctrl+hover",
+        action: "preview an image path (png, jpg, gif, webp)",
+        scope: Scope::Terminal,
+    },
+    Binding {
         chord: "double / triple click",
         action: "select word / line (copies on release)",
         scope: Scope::Terminal,

@@ -16,7 +16,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use egui::{Align2, FontId, Rect, Sense, UiBuilder, Vec2};
+use egui::{Align2, Color32, FontId, Rect, Sense, Stroke, StrokeKind, UiBuilder, Vec2};
 use giverny_core::agent::AgentState;
 use giverny_core::tabs::TabId;
 use giverny_term::frozen::{FrozenView, Saved};
@@ -28,9 +28,9 @@ use crate::chrome::Chrome;
 /// Height of the bar under a parked tab's screen.
 const BAR_H: f32 = 60.0;
 
-/// The resume button: big and filled, so a parked tab says at a glance
-/// what to do with it.
-const BUTTON: Vec2 = Vec2::new(220.0, 40.0);
+/// The resume button: centred and roomy, but drawn quiet like the settings
+/// button, so a window of parked tabs is not a wall of accent colour.
+const BUTTON: Vec2 = Vec2::new(200.0, 34.0);
 
 /// How long a resuming tab keeps its preview up at most: past it, whatever
 /// the terminal shows is the better answer.
@@ -417,19 +417,31 @@ fn show_in(
                     chrome.dim,
                 );
             }
-            let button = egui::Button::new(
-                egui::RichText::new("resume session")
-                    .size(16.0)
-                    .strong()
-                    .color(chrome.on_accent()),
-            )
-            .fill(chrome.accent)
-            .corner_radius(6.0);
             let at = Rect::from_min_size(egui::pos2(x, mid - BUTTON.y / 2.0), BUTTON);
             let response = ui
-                .put(at, button)
+                .interact(at, ui.auto_id_with("park-resume"), Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(format!("Start {agent} again on this conversation (Enter)"));
+            // Drawn like the settings button: a faint see-through fill and a
+            // thin outline, brighter under the pointer.
+            let hovered = response.hovered();
+            painter.rect(
+                at,
+                6.0,
+                Color32::from_rgba_unmultiplied(255, 255, 255, if hovered { 22 } else { 10 }),
+                Stroke::new(
+                    1.0,
+                    chrome.dim.gamma_multiply(if hovered { 0.6 } else { 0.35 }),
+                ),
+                StrokeKind::Inside,
+            );
+            painter.text(
+                at.center(),
+                Align2::CENTER_CENTER,
+                "resume session",
+                FontId::monospace(12.0),
+                chrome.fg,
+            );
             // Enter resumes: a focused button clicks on it.
             if focus_button
                 && !ui.ctx().text_edit_focused()

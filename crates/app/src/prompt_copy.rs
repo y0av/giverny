@@ -71,13 +71,13 @@ fn after_mark(agent: Agent, row: &str) -> Option<&str> {
     agent.marks().iter().find_map(|&m| row.strip_prefix(m))
 }
 
-fn is_rule(row: &str) -> bool {
+pub(crate) fn is_rule(row: &str) -> bool {
     let row = row.trim();
     !row.is_empty() && row.chars().all(|c| c == '─')
 }
 
 /// Tags the agents show in place of what they do not: a paste, an image.
-const TAGS: [&str; 3] = ["[Pasted", "[Image", "[image"];
+pub(crate) const TAGS: [&str; 3] = ["[Pasted", "[Image", "[image"];
 
 /// `text` cut at the agents' tags: the text around them, and whether there
 /// were any.
@@ -428,6 +428,13 @@ pub(crate) fn side(row: f32) -> f32 {
     row.max(12.0)
 }
 
+/// What a button draws.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Icon {
+    Copy,
+    Cut,
+}
+
 /// A copy button at `rect`: a click puts `text()` on the clipboard, and a
 /// check mark shows for a moment after. `done` is where that moment is
 /// kept, and which of the buttons sharing it it was. True when clicked.
@@ -436,8 +443,23 @@ pub(crate) fn button(
     rect: Rect,
     id: egui::Id,
     chrome: &Chrome,
+    done: (egui::Id, usize),
+    tip: &str,
+    text: impl FnOnce() -> Option<String>,
+) -> bool {
+    icon_button(ui, rect, id, chrome, done, tip, Icon::Copy, text)
+}
+
+/// [`button`], drawing `icon`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn icon_button(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    id: egui::Id,
+    chrome: &Chrome,
     (done, which): (egui::Id, usize),
     tip: &str,
+    icon: Icon,
     text: impl FnOnce() -> Option<String>,
 ) -> bool {
     let ctx = ui.ctx().clone();
@@ -445,7 +467,7 @@ pub(crate) fn button(
         .data(|d| d.get_temp::<(usize, Instant)>(done))
         .is_some_and(|(at, when)| at == which && when.elapsed() < SHOW_DONE);
     let response = ui.interact(rect, id, Sense::click());
-    paint(ui.painter(), rect, chrome, response.hovered(), copied);
+    paint(ui.painter(), rect, chrome, icon, response.hovered(), copied);
     let response = response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tip);
@@ -460,12 +482,12 @@ pub(crate) fn button(
     true
 }
 
-/// Two sheets, one over the other; a check mark once copied. Laid on
-/// whole pixels, so its one-pixel lines stay sharp at any scale.
+/// Two sheets, one over the other, or scissors; a check mark once copied.
+/// Laid on whole pixels, so its one-pixel lines stay sharp at any scale.
 ///
 /// At rest it is faint and see-through: it sits over the end of a prompt's
 /// row, and a long row reaches the edge. Hovered, it is solid.
-fn paint(p: &egui::Painter, r: Rect, chrome: &Chrome, hover: bool, copied: bool) {
+fn paint(p: &egui::Painter, r: Rect, chrome: &Chrome, icon: Icon, hover: bool, copied: bool) {
     let ppp = p.pixels_per_point();
     let px = 1.0 / ppp;
     let snap = |v: f32| (v * ppp).round() / ppp;
@@ -494,6 +516,10 @@ fn paint(p: &egui::Painter, r: Rect, chrome: &Chrome, hover: bool, copied: bool)
         return;
     }
     let line = Stroke::new(ppp.round().max(1.0) * px, ink);
+    if icon == Icon::Cut {
+        scissors(p, c, s, line);
+        return;
+    }
     let sheet = |x: f32, y: f32| {
         Rect::from_min_max(
             egui::pos2(snap(c.x + x * s), snap(c.y + y * s)),
@@ -514,6 +540,19 @@ fn paint(p: &egui::Painter, r: Rect, chrome: &Chrome, hover: bool, copied: bool)
     ];
     p.add(egui::Shape::line(edge, line));
     p.rect_stroke(front, 1.5, line, StrokeKind::Inside);
+}
+
+/// Two blades crossing above two finger rings, pointing up.
+fn scissors(p: &egui::Painter, c: egui::Pos2, s: f32, line: Stroke) {
+    let ring = 0.12 * s;
+    let left = c + Vec2::new(-0.17 * s, 0.22 * s);
+    let right = c + Vec2::new(0.17 * s, 0.22 * s);
+    p.circle_stroke(left, ring, line);
+    p.circle_stroke(right, ring, line);
+    // Each blade leaves the top of its ring and crosses to the other side.
+    let top = |at: egui::Pos2| at - Vec2::new(0.0, ring);
+    p.line_segment([top(left), c + Vec2::new(0.20 * s, -0.34 * s)], line);
+    p.line_segment([top(right), c + Vec2::new(-0.20 * s, -0.34 * s)], line);
 }
 
 #[cfg(test)]

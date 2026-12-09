@@ -376,6 +376,19 @@ impl TermSession {
         viewport_rows(self.term.lock().grid())
     }
 
+    /// Whether every letter on row `row` of the view, from column `from` on,
+    /// is drawn faint: dimmed, or in a mid grey. Programs draw hints and
+    /// placeholders that way (Claude's `Try "…"`), and what was typed in
+    /// neither. A row with no letters is faint too.
+    pub fn faint_from(&self, row: usize, from: usize) -> bool {
+        faint_from(self.term.lock().grid(), row, from)
+    }
+
+    /// Whether the view is at the live screen, not scrolled back.
+    pub fn at_bottom(&self) -> bool {
+        self.term.lock().grid().display_offset() == 0
+    }
+
     /// Walk the rows above the top of the view, nearest first, at most `max`
     /// of them, until `found` returns something. Each row comes as its text
     /// and whether its first cell is shaded, as in [`Self::viewport_rows`].
@@ -657,6 +670,38 @@ fn row_shaded(grid: &Grid, line: alacritty_terminal::index::Line) -> bool {
     grid[Point::new(line, Column(0))].bg != Color::Named(NamedColor::Background)
 }
 
+/// [`TermSession::faint_from`] in a grid.
+fn faint_from(grid: &Grid, row: usize, from: usize) -> bool {
+    use alacritty_terminal::grid::Dimensions;
+    use alacritty_terminal::index::{Column, Line, Point};
+    use alacritty_terminal::term::cell::Flags;
+    let line = Line(row as i32 - grid.display_offset() as i32);
+    if row >= grid.screen_lines() {
+        return true;
+    }
+    (from..grid.columns())
+        .map(|c| &grid[Point::new(line, Column(c))])
+        // A drawn cursor is inverse, in whatever colour the program likes.
+        .filter(|cell| {
+            !cell.c.is_whitespace() && cell.c != '\0' && !cell.flags.contains(Flags::INVERSE)
+        })
+        .all(|cell| cell.flags.contains(Flags::DIM) || is_grey(cell.fg))
+}
+
+/// A mid grey: neither the text colour of a dark theme nor of a light one.
+fn is_grey(color: alacritty_terminal::vte::ansi::Color) -> bool {
+    use alacritty_terminal::vte::ansi::{Color, NamedColor};
+    match color {
+        Color::Spec(c) => {
+            let (lo, hi) = (c.r.min(c.g).min(c.b), c.r.max(c.g).max(c.b));
+            hi - lo <= 12 && (60..=200).contains(&hi)
+        }
+        Color::Named(NamedColor::BrightBlack | NamedColor::DimForeground) => true,
+        Color::Indexed(i) => i == 8 || (240..=250).contains(&i),
+        _ => false,
+    }
+}
+
 /// [`TermSession::viewport_rows`] of a grid.
 fn viewport_rows(grid: &Grid) -> Vec<(String, bool)> {
     use alacritty_terminal::grid::Dimensions;
@@ -844,6 +889,28 @@ mod tests {
         let mut parser: Processor = Processor::new();
         parser.advance(&mut term, bytes);
         term
+    }
+
+    #[test]
+    fn grey_and_dim_text_is_faint_and_typed_text_is_not() {
+        let t = term(
+            40,
+            5,
+            concat!(
+                "\u{276f} \x1b[38;2;153;153;153mTry \"fix lint\"\x1b[0m\r\n",
+                "\u{276f} \x1b[38;2;255;255;255mfix lint\x1b[0m\r\n",
+                "\u{276f} \x1b[2mhint\x1b[0m\r\n",
+                "\u{276f} \x1b[7mT\x1b[0;38;2;153;153;153mry\x1b[0m\r\n",
+                "\u{276f} ",
+            )
+            .as_bytes(),
+        );
+        let faint = |row| faint_from(t.grid(), row, 2);
+        assert!(faint(0), "a grey placeholder");
+        assert!(!faint(1), "white text typed");
+        assert!(faint(2), "dimmed");
+        assert!(faint(3), "the cursor over a placeholder");
+        assert!(faint(4), "nothing at all");
     }
 
     #[test]

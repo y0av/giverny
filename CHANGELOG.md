@@ -6,6 +6,10 @@
   file, such as a screenshot Claude just saved, and the image shows beside
   it with its size. A tab running ssh, mosh or a container shell shows no
   preview, since the path is probably on the other machine.
+- **Cut a draft from Claude's input.** While Claude is idle, a scissors
+  button at the right end of its input line copies what you typed and
+  clears it. Up brings the draft back. A paste in the draft is copied as
+  its `[Pasted text]` tag.
 
 ## v1.9.0 — 2026-12-08
 

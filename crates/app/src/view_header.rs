@@ -163,7 +163,7 @@ pub fn show(ui: &mut Ui, term: Rect, head: &Head, chrome: &Chrome, tab: TabId) -
 
     // Registered after the page, so a click on the band is the band's and
     // never reaches the page under it.
-    let id = egui::Id::new(("view_header", tab));
+    let id = egui::Id::unique(("view_header", tab));
     ui.interact(band, id, Sense::click());
     let close = Rect::from_min_size(
         egui::pos2(band.max.x - CLOSE_W - 4.0, band.min.y + 3.0),

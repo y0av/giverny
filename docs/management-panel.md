@@ -6,7 +6,7 @@ This document is the contract between Giverny and anything that writes rows. Giv
 
 The pane is off by default; turn it on with `claude.management_panel` (Settings → Management panel).
 
-**The pane shows only when subagents are involved**: in a tab whose session has a real subagent, running or done this session, or whose session is a manager (see **The manager mark**), so its Next up shows before its first spawn. A feed never opens it by itself, and every row drawn is a real agent, save a manager's Next up rows (see **Merge with the live rows**).
+**The pane shows only when subagents are involved**: in a tab whose session has a real subagent, running or done this session, or whose session is a manager (see **The manager mark**), so its Next up shows before its first spawn. A feed never opens it by itself, and every row drawn is a real agent, save a manager's Next up rows (see **Merge with the live rows**). In a split, each terminal has its own pane under it, for its own session; a parked tab has none until it resumes.
 
 **Settings → Management panel** holds the pane's switch and one switch per column, in the order the pane draws them (`[management_panel.columns]`: `stage`, `id`, `title`, `elapsed`, `eta`, `now`, `tokens`, all on by default). A column switched off takes no width; the rest close up and TASK takes the room. ETA also takes no width while no row has an estimate, as in a session with no feed. Every one applies as it is changed. Which **Done** rows show has no row there but is honoured when set by hand in `config.toml` (`management_panel.done_rows`: `"all"` by default, `"hide"`, or `"last"` for the newest `management_panel.done_last` of them).
 

@@ -146,6 +146,8 @@ pub struct TranscriptView {
 pub struct Drawn {
     /// The "back" button was clicked.
     pub back: bool,
+    /// It was clicked, or a drag began on it.
+    pub pressed: bool,
     /// Where the page is: the terminal's area.
     pub rect: Rect,
 }
@@ -215,6 +217,11 @@ impl WorkerPage {
     /// What a line typed in the box asks of the manager, if one can be.
     pub fn ask(&self) -> Option<&Ask> {
         self.input.as_ref().map(|i| &i.ask)
+    }
+
+    /// The box has text in it that no manager has yet.
+    pub fn has_draft(&self) -> bool {
+        self.input.as_ref().is_some_and(|i| !i.text.is_empty())
     }
 
     /// The box's line is on its way, went, or was refused: the box says so
@@ -368,6 +375,7 @@ impl WorkerPage {
         let shown = self.page.show(ui, shared, bg, (&marks, labels, fill));
         Drawn {
             back: shown.button_pressed,
+            pressed: shown.response.clicked() || shown.response.drag_started(),
             rect: shown.response.rect,
         }
     }

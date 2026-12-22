@@ -9,6 +9,9 @@ mod desktop;
 mod icon;
 mod ime;
 mod keymap;
+mod list_hide;
+mod management_live;
+mod management_panel;
 mod oom;
 mod overlays;
 mod panes;
@@ -540,7 +543,8 @@ fn main() -> eframe::Result {
     // Subcommands that never open a window.
     match std::env::args().nth(1).as_deref() {
         Some("relay") => {
-            giverny_claude::hooks::run_relay(&Paths::default_dirs().hook_spool());
+            let paths = Paths::default_dirs();
+            giverny_claude::hooks::run_relay(&paths.hook_spool());
             return Ok(());
         }
         Some("codex-hooks") => {
@@ -1276,6 +1280,9 @@ pub struct App {
     wslg_watchdog: Option<wslg_watchdog::Handle>,
     /// Tabs whose session stopped because the account ran out of limit.
     limited: HashMap<TabId, Limited>,
+    /// Each tab's management panel view state (`claude.management_panel`);
+    /// the rows are `claude.agents`'.
+    agent_views: management_panel::Views,
     /// Each tab's Claude state as of the last frame: stopping is a transition,
     /// not a state, and only the transition is worth looking at a screen for.
     was: HashMap<TabId, claude_watch::ClaudeState>,
@@ -1843,6 +1850,7 @@ impl App {
             #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
             wslg_watchdog,
             limited: HashMap::new(),
+            agent_views: management_panel::Views::default(),
             was: HashMap::new(),
             unseen_done: HashSet::new(),
             fg_running: HashMap::new(),
@@ -1883,6 +1891,8 @@ impl App {
         #[cfg(unix)]
         shut_down_on_signal(cc.egui_ctx.clone(), app.terminating.clone());
         set_up_accounts(&mut app.claude, &app.cfg, config_read);
+        app.claude
+            .set_management_panel(app.cfg.claude.management_panel);
         if app.ws.tabs.is_empty() {
             let cat = app.ws.categories[0].id;
             app.apply(
@@ -2141,6 +2151,7 @@ impl App {
                 // recent stack yet. Commit the walk first, so closing the
                 // previewed tab goes back to it.
                 self.end_switch();
+                self.agent_views.forget(id);
                 if let Some(rt) = self.rt.remove(&id)
                     && let Some(session) = rt.session
                 {
@@ -3334,6 +3345,10 @@ impl App {
         if cfg.claude.auto_mode != self.cfg.claude.auto_mode {
             self.claude.set_auto_mode(cfg.claude.auto_mode);
         }
+        if cfg.claude.management_panel != self.cfg.claude.management_panel {
+            self.claude
+                .set_management_panel(cfg.claude.management_panel);
+        }
         let opacity = opacity_for(self.see_through, &cfg);
         if opacity != self.shared.opacity {
             self.shared.opacity = opacity;
@@ -3813,7 +3828,8 @@ impl App {
     }
 
     /// The user looked at tab `id`: its done-markers clear, Claude's tick and
-    /// the unseen-finish badge alike.
+    /// the unseen-finish badge alike. A look at a tab that wore the tick
+    /// flashes its management panel's rows that landed since the last one.
     fn mark_seen(&mut self, id: TabId) {
         // Selecting a split row puts all of its terminals in front of you.
         let ids = match self.ws.active {
@@ -3821,6 +3837,11 @@ impl App {
             _ => vec![id],
         };
         for id in ids {
+            let ticked = self.unseen_done.contains(&id)
+                || self.claude.state_of(id) == claude_watch::ClaudeState::DoneUnseen;
+            if ticked {
+                self.agent_views.flash_new_done(id);
+            }
             self.claude.mark_viewed(id);
             self.codex.attended(id);
             self.unseen_done.remove(&id);
@@ -4063,6 +4084,9 @@ impl App {
             return Err(park::Blocked::NotLive);
         };
         self.park.parked(id, Instant::now());
+        // Its session is down now, whenever the hook saying so comes: the
+        // management panel waits for the resumed one.
+        self.claude.agents.session_ended(id);
         match state::load_screen(&self.paths, id) {
             Some(text) => self.park.set_view(id, &text),
             None => self.park.forget_view(id),
@@ -4516,6 +4540,32 @@ impl App {
             self.queue_app_restore(tab);
         }
 
+        // The management panel takes the bottom of the terminal's area, once
+        // the tab's session is up: each terminal of a split has its own, for
+        // the agents of its own session.
+        if self.cfg.claude.management_panel {
+            management_panel::show(
+                &mut self.agent_views,
+                tab,
+                self.claude.agents.shown(tab),
+                management_panel::limit_for(
+                    &self.claude,
+                    tab,
+                    self.limited.get(&tab).map(|w| w.reopens),
+                    jiff::Timestamp::now(),
+                ),
+                &self.cfg.management_panel,
+                &mut self.shared,
+                ui,
+            );
+        }
+
+        // With the management panel on, it stands in for Claude Code's
+        // own agent list: the list is kept out of the picture, in the
+        // tab's own Claude Code alone (the one in front of its shell; a
+        // claude in a multiplexer or a nested shell keeps its list).
+        let hide_list = self.cfg.claude.management_panel
+            && list_hide::own_claude(self.ws.tab(tab).and_then(|t| t.foreground.as_deref()));
         if let Some(rt) = self.rt.get_mut(&tab) {
             if let Some(session) = &mut rt.session {
                 // The wheel over the closed prompt bar, and over the
@@ -4525,6 +4575,8 @@ impl App {
                         .chain(prompt_copy::layers(tab, rt.prompt_copy.last())),
                 );
                 rt.view.owns_keys = focused;
+                rt.view.hide_for = hide_list.then_some(list_hide::hidden_rows as fn(&str) -> _);
+                rt.view.tail_for = hide_list.then_some(list_hide::tail_rows as fn(&str) -> _);
                 // Coming back from parked: the preview stays over the
                 // terminal until the agent has drawn its own screen, and the
                 // terminal under it is not painted, or its see-through

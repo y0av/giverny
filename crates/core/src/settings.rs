@@ -273,6 +273,22 @@ pub const SETTINGS: &[SettingDef] = &[
         },
     },
     SettingDef {
+        key: "window.blur",
+        label: "blur behind",
+        section: Section::Appearance,
+        doc: "Frosted glass: the desktop blurs what shows through a see-through window.",
+        note: &[
+            "Shows only with window opacity below 1.0. The blur is the",
+            "desktop's, so it works where the desktop offers it: KDE Plasma",
+            "(Wayland and X11), macOS, and Wayland desktops that speak the",
+            "standard background-effect protocol. GNOME and Windows ignore",
+            "it. How strong it is is the desktop's setting (on KDE, System",
+            "Settings > Desktop Effects > Blur).",
+        ],
+        needs_restart: false,
+        kind: Kind::Bool { default: false },
+    },
+    SettingDef {
         key: "titles.strip_host_prefix",
         label: "strip user@host:",
         section: Section::Titles,
@@ -396,15 +412,40 @@ pub const SETTINGS: &[SettingDef] = &[
         kind: Kind::Bool { default: false },
     },
     SettingDef {
-        key: "behavior.restore_claude",
+        key: "behavior.resume",
         label: "resume conversations",
         section: Section::Restore,
-        doc: "Re-run `claude --resume` in restored tabs.",
-        note: &[],
+        doc: "When a parked Claude or Codex tab starts its conversation again.",
+        note: &[
+            "A parked tab shows the last screen of its conversation, grayed,",
+            "with no agent running behind it. Every agent tab is parked when",
+            "Giverny starts. `click` resumes it from the button under that",
+            "screen (or Enter); `focus` resumes it as soon as you open the tab;",
+            "`off` never resumes: the tab starts as a plain shell.",
+        ],
         needs_restart: false,
         kind: Kind::Choice {
-            default: "auto",
-            options: &["auto", "prompt", "off"],
+            default: "click",
+            options: &["click", "focus", "off"],
+        },
+    },
+    SettingDef {
+        key: "behavior.park_after_minutes",
+        label: "park idle tabs after (minutes)",
+        section: Section::Restore,
+        doc: "Park a Claude or Codex tab idle this long and out of sight; 0 never does.",
+        note: &[
+            "Parking ends the agent and keeps its conversation, so the memory",
+            "it held (a few hundred MB each) is freed until you resume it.",
+            "A tab is left alone while its agent works, waits on you, runs",
+            "something in the background, or has text typed since its last",
+            "turn. The tab's right-click menu parks one by hand.",
+        ],
+        needs_restart: false,
+        kind: Kind::Int {
+            default: 0,
+            min: 0,
+            max: 10_080,
         },
     },
     SettingDef {
@@ -468,7 +509,7 @@ pub const SETTINGS: &[SettingDef] = &[
         key: "codex.executable",
         label: "Codex executable",
         section: Section::Codex,
-        doc: "Executable name on PATH, or an explicit path.",
+        doc: "Executable name or explicit path. Searched on PATH and common install folders; a missing path falls back to that search.",
         note: &[],
         needs_restart: false,
         kind: Kind::Text {
@@ -807,9 +848,10 @@ mod tests {
         assert_eq!(parsed.font.family, defaults.font.family);
         assert_eq!(parsed.theme.name, defaults.theme.name);
         assert_eq!(parsed.window.opacity, defaults.window.opacity);
+        assert_eq!(parsed.behavior.resume, defaults.behavior.resume);
         assert_eq!(
-            parsed.behavior.restore_claude,
-            defaults.behavior.restore_claude
+            parsed.behavior.park_after_minutes,
+            defaults.behavior.park_after_minutes
         );
         assert_eq!(
             parsed.behavior.notifications,
@@ -907,6 +949,15 @@ mod tests {
             titles[glyph + 1..glyph + 3],
             ["rail.animate", "rail.calm_busy"]
         );
+    }
+
+    #[test]
+    fn blur_is_an_opt_in_appearance_switch() {
+        let def = by_key("window.blur").expect("window.blur is declared");
+        assert_eq!(def.section, Section::Appearance);
+        assert!(!def.needs_restart, "it changes live");
+        assert!(matches!(def.kind, Kind::Bool { default: false }));
+        assert!(!config::WindowConfig::default().blur);
     }
 
     #[test]

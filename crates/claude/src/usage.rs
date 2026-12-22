@@ -314,25 +314,82 @@ pub fn refresh_describe(config_dir: &Path) -> anyhow::Result<String> {
             );
         }
     }
-    Ok(format!("{line} -p /usage"))
+    let quiet = if keeps_no_session(config_dir) {
+        " --no-session-persistence"
+    } else {
+        ""
+    };
+    Ok(format!("{line} -p /usage{quiet}"))
+}
+
+/// What a run of `claude -p /usage` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refreshed {
+    /// The account's numbers were fetched again.
+    Yes,
+    /// It ran and exited cleanly, and the numbers did not move: the account
+    /// is signed out, or this Claude Code no longer fetches them for
+    /// `-p /usage` (2.1 prints only the session's cost). Asking again soon
+    /// will not change that.
+    NoChange,
+}
+
+/// Can the `claude` that refreshes this account be told not to save the
+/// run as a session? Every refresh is a session of its own to Claude Code,
+/// and without `--no-session-persistence` each one left a transcript and a
+/// `session-env` folder behind: one a minute per account, for as long as
+/// Giverny was open, every one of them in `claude --resume`.
+///
+/// Asked of its `--help` once per program: an older Claude Code that does
+/// not know the flag would refuse to run at all.
+fn keeps_no_session(config_dir: &Path) -> bool {
+    use std::collections::HashMap;
+    use std::process::Stdio;
+    use std::sync::{Mutex, OnceLock};
+    static KNOWN: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    let Ok(mut probe) = refresh_command(config_dir) else {
+        return false;
+    };
+    let mut key = probe.get_program().to_string_lossy().into_owned();
+    for arg in probe.get_args() {
+        key.push(' ');
+        key.push_str(&arg.to_string_lossy());
+    }
+    let known = KNOWN.get_or_init(Default::default);
+    if let Some(&yes) = known.lock().unwrap().get(&key) {
+        return yes;
+    }
+    let yes = probe
+        .arg("--help")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("--no-session-persistence"));
+    known.lock().unwrap().insert(key, yes);
+    yes
 }
 
 /// Ask Claude Code to refresh its own usage cache for one account.
 ///
-/// `claude -p /usage` performs the fetch Claude would do interactively and
-/// rewrites `cachedUsageUtilization`, which we then read as usual. This is
+/// `claude -p /usage` performed the fetch Claude would do interactively and
+/// rewrote `cachedUsageUtilization`, which we then read as usual. This is
 /// why Giverny needs no credentials and makes no Anthropic request of its
-/// own: the first-party client does it, we just ask.
+/// own: the first-party client does it, we just ask. Claude Code 2.1 no
+/// longer fetches anything for it, and says so only by leaving the numbers
+/// where they were: [`Refreshed::NoChange`].
 ///
 /// Blocking (seconds); call from a background thread. Failure is normal —
 /// a logged-out account, no `claude` installed — and is not worth surfacing.
 /// An account inside WSL is refreshed inside WSL; see `refresh_command`.
-pub fn refresh_via_cli(config_dir: &Path) -> anyhow::Result<()> {
+pub fn refresh_via_cli(config_dir: &Path) -> anyhow::Result<Refreshed> {
     use std::process::Stdio;
     let before = read(config_dir).map(|u| u.fetched_at_ms).unwrap_or(0);
-    let mut child = refresh_command(config_dir)?
-        .arg("-p")
-        .arg("/usage")
+    let mut cmd = refresh_command(config_dir)?;
+    cmd.arg("-p").arg("/usage");
+    if keeps_no_session(config_dir) {
+        cmd.arg("--no-session-persistence");
+    }
+    let mut child = cmd
         // Never let it inherit a tab's identity: this is not a tab session.
         .env_remove("GIVERNY_TAB_ID")
         .env_remove("GIVERNY_NONCE")
@@ -356,12 +413,11 @@ pub fn refresh_via_cli(config_dir: &Path) -> anyhow::Result<()> {
                 // 0 — which read as success, once a minute, for as long as
                 // the account stayed logged out.
                 let after = read(config_dir).map(|u| u.fetched_at_ms).unwrap_or(0);
-                if after <= before {
-                    anyhow::bail!(
-                        "claude -p /usage left the cache untouched — is this account signed in?"
-                    );
-                }
-                return Ok(());
+                return Ok(if after > before {
+                    Refreshed::Yes
+                } else {
+                    Refreshed::NoChange
+                });
             }
             None if std::time::Instant::now() > deadline => {
                 let _ = child.kill();

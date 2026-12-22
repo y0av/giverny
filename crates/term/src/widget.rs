@@ -34,8 +34,8 @@ pub const DEFAULT_FONT_SIZE: f32 = 13.0;
 
 /// Render resources shared by all tabs.
 pub struct RenderShared {
-    fonts: FontSet,
-    atlas: Atlas,
+    pub(crate) fonts: FontSet,
+    pub(crate) atlas: Atlas,
     pub theme: Theme,
     /// Font size in logical points.
     pub font_size: f32,
@@ -43,7 +43,7 @@ pub struct RenderShared {
     /// the window was not made see-through.
     pub opacity: f32,
     metrics: Option<(u32, CellMetrics)>,
-    generation: u32,
+    pub(crate) generation: u32,
 }
 
 impl RenderShared {
@@ -70,7 +70,7 @@ impl RenderShared {
         self.generation = self.generation.wrapping_add(1);
     }
 
-    fn metrics_for(&mut self, px: f32) -> CellMetrics {
+    pub(crate) fn metrics_for(&mut self, px: f32) -> CellMetrics {
         let key = px.to_bits();
         if let Some((k, m)) = self.metrics
             && k == key
@@ -160,6 +160,18 @@ pub struct TabView {
     /// text in the clipboard while the terminal had the keyboard: the app
     /// looks for files or an image there and pastes them.
     pub paste_image: bool,
+    /// Whether this terminal takes the keys meant for "the" terminal (search,
+    /// hints, Escape out of them). With several on screen only the focused
+    /// one does; set by the app before [`TabView::show`].
+    pub owns_keys: bool,
+    /// Whether the terminal is painted. The app clears it while it draws
+    /// something of its own over the whole terminal (a resuming tab's
+    /// preview): in a see-through window the two backgrounds would stack,
+    /// and the pane would come out darker than the rest. The terminal is
+    /// still laid out and still takes keys.
+    pub painted: bool,
+    /// Whether the last frame was built with a hollow cursor.
+    last_hollow: bool,
 }
 
 /// Labelled targets on the visible screen.
@@ -197,6 +209,24 @@ fn cursor_blink(since: f64) -> (bool, Option<f64>) {
     // A hair past the edge, so the frame lands on the far side of it.
     let wait = (to_edge / BLINK_HZ).min(BLINK_FOR - since) + 0.005;
     (visible, Some(wait))
+}
+
+/// Hidden, scrolled-away and unfocused cursors have no animation clock.
+/// Becoming visible again starts solid, just like receiving focus.
+fn update_cursor_blink(
+    from: &mut Option<f64>,
+    now: f64,
+    active: bool,
+    typing: bool,
+) -> (bool, Option<f64>) {
+    if !active {
+        *from = None;
+        return (true, None);
+    }
+    if from.is_none() || typing {
+        *from = Some(now);
+    }
+    cursor_blink(now - from.unwrap())
 }
 
 /// Input that restarts the blink: what a person typing produces.
@@ -240,6 +270,9 @@ impl Default for TabView {
             textures: std::collections::HashMap::new(),
             paste_chord: input::PasteChord::default(),
             paste_image: false,
+            owns_keys: true,
+            painted: true,
+            last_hollow: false,
         }
     }
 }
@@ -412,15 +445,14 @@ impl TabView {
             crate::pace::note_input();
         }
         crate::pace::note_frame(window_focused, predicted_dt);
-        if !focused {
-            self.blink_from = None;
-        } else if self.blink_from.is_none() || ui.input(|i| i.events.iter().any(is_typing)) {
-            self.blink_from = Some(now);
-        }
-        let (cursor_visible, next_edge) = match self.blink_from {
-            Some(from) => cursor_blink(now - from),
-            None => (true, None),
-        };
+        let blink_active =
+            focused && window_focused && self.owns_keys && session.cursor_on_screen();
+        let (cursor_visible, next_edge) = update_cursor_blink(
+            &mut self.blink_from,
+            now,
+            blink_active,
+            ui.input(|i| i.events.iter().any(is_typing)),
+        );
         if let Some(wait) = next_edge {
             // Plus egui's predicted frame time, which it takes off every
             // delayed repaint: without it the frame lands just before the
@@ -433,13 +465,16 @@ impl TabView {
         // Paint.
         let origin_px = Vec2::new((rect.min.x * ppp).round(), (rect.min.y * ppp).round());
         let dirty = session.take_dirty();
+        let hollow = !self.owns_keys;
         let needs_rebuild = dirty
             || self.last_blink != cursor_visible
+            || self.last_hollow != hollow
             || self
                 .cached
                 .as_ref()
                 .is_none_or(|c| c.origin_px != origin_px || c.generation != shared.generation);
         self.last_blink = cursor_visible;
+        self.last_hollow = hollow;
         if needs_rebuild {
             let snapshot = {
                 let term = session.term.lock();
@@ -455,6 +490,7 @@ impl TabView {
                 origin_px,
                 pixels_per_point: ppp,
                 cursor_visible,
+                cursor_hollow: hollow,
             };
             let built = mesh::build(&snapshot, &mut params);
             let mut meshes = Vec::with_capacity(built.glyphs.len() + 2);
@@ -469,6 +505,22 @@ impl TabView {
             });
         }
 
+        // Let the platform position IME candidate windows near the pane.
+        if response.has_focus() {
+            let cursor_pos = Pos2::new(rect.min.x, rect.min.y);
+            ui.ctx().output_mut(|o| {
+                o.ime = Some(egui::output::IMEOutput {
+                    purpose: egui::IMEPurpose::Terminal,
+                    rect: Rect::from_min_size(cursor_pos, Vec2::new(cw_pt, ch_pt)),
+                    cursor_rect: Rect::from_min_size(cursor_pos, Vec2::new(1.0, ch_pt)),
+                    should_interrupt_composition: false,
+                });
+            });
+        }
+
+        if !self.painted {
+            return response;
+        }
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, see_through(shared.theme.bg, shared.opacity));
         // Search match rows, as bands across the grid.
@@ -550,18 +602,6 @@ impl TabView {
                 Vec2::new((len as f32 * metrics.cell_w as f32) / ppp, 1.0),
             );
             painter.rect_filled(underline, 0.0, shared.theme.ansi[12]);
-        }
-
-        // Let the platform position IME candidate windows near the pane.
-        if response.has_focus() {
-            let cursor_pos = Pos2::new(rect.min.x, rect.min.y);
-            ui.ctx().output_mut(|o| {
-                o.ime = Some(egui::output::IMEOutput {
-                    rect: Rect::from_min_size(cursor_pos, Vec2::new(cw_pt, ch_pt)),
-                    cursor_rect: Rect::from_min_size(cursor_pos, Vec2::new(1.0, ch_pt)),
-                    should_interrupt_composition: false,
-                });
-            });
         }
 
         response
@@ -960,7 +1000,8 @@ impl TabView {
         ppp: f32,
         m: CellMetrics,
     ) {
-        let toggle = ui.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::E));
+        let toggle = self.owns_keys
+            && ui.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::E));
         if toggle {
             self.hints = match self.hints.take() {
                 Some(_) => None,
@@ -976,6 +1017,11 @@ impl TabView {
 
         // Read the choice before painting, so a hit closes in the same frame.
         let mut chosen: Option<(char, bool)> = None;
+        if !self.owns_keys {
+            // Focus moved to another terminal: its letters are its own to
+            // type, so the labels here go.
+            return;
+        }
         let mut close = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         ui.input_mut(|i| {
             i.events.retain(|ev| {
@@ -1149,7 +1195,8 @@ impl TabView {
         _m: CellMetrics,
     ) {
         // Open/close chords are consumed before the terminal sees them.
-        let toggle = ui.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::F));
+        let toggle = self.owns_keys
+            && ui.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::F));
         if toggle {
             self.search = match self.search.take() {
                 Some(s) => {
@@ -1169,6 +1216,9 @@ impl TabView {
         let mut close = false;
         let mut step: Option<Direction> = None;
         ui.input_mut(|i| {
+            if !self.owns_keys {
+                return;
+            }
             if i.consume_key(Modifiers::NONE, Key::Escape) {
                 close = true;
             }
@@ -1310,7 +1360,10 @@ fn button_code(button: PointerButton) -> Option<MouseCode> {
 /// A drawn cell → the grid cell it shows. On a row drawn right to left the
 /// column under the pointer is not the cell's column, and the left half of
 /// a right-to-left letter is the end of it, not the start.
-fn grid_cell(orders: &[(u16, RowOrder)], (col, line, side): (u16, u16, Side)) -> (u16, u16, Side) {
+pub(crate) fn grid_cell(
+    orders: &[(u16, RowOrder)],
+    (col, line, side): (u16, u16, Side),
+) -> (u16, u16, Side) {
     let Some((_, order)) = orders.iter().find(|(l, _)| *l == line) else {
         return (col, line, side);
     };
@@ -1340,7 +1393,7 @@ fn drawn_span(orders: &[(u16, RowOrder)], line: u16, start: u16, len: u16) -> (u
 }
 
 /// Pointer position → 0-based viewport cell + cell side.
-fn cell_at(rect: Rect, ppp: f32, m: CellMetrics, pos: Pos2) -> (u16, u16, Side) {
+pub(crate) fn cell_at(rect: Rect, ppp: f32, m: CellMetrics, pos: Pos2) -> (u16, u16, Side) {
     let x_px = ((pos.x - rect.min.x) * ppp).max(0.0);
     let y_px = ((pos.y - rect.min.y) * ppp).max(0.0);
     let col = (x_px / m.cell_w as f32).floor() as u16;
@@ -1356,7 +1409,26 @@ fn cell_at(rect: Rect, ppp: f32, m: CellMetrics, pos: Pos2) -> (u16, u16, Side) 
 
 #[cfg(test)]
 mod blink_tests {
-    use super::cursor_blink;
+    use super::{cursor_blink, update_cursor_blink};
+
+    #[test]
+    fn invisible_cursor_stops_waking_and_reappears_solid() {
+        let mut from = None;
+        assert!(update_cursor_blink(&mut from, 0.0, true, false).1.is_some());
+        assert!(!update_cursor_blink(&mut from, 0.5, true, false).0);
+        assert_eq!(
+            update_cursor_blink(&mut from, 0.6, false, false),
+            (true, None)
+        );
+        assert_eq!(
+            update_cursor_blink(&mut from, 5.0, false, true),
+            (true, None)
+        );
+        let (shown, wait) = update_cursor_blink(&mut from, 5.5, true, false);
+        assert!(shown && wait.is_some());
+        assert!(!update_cursor_blink(&mut from, 6.0, true, false).0);
+        assert!(update_cursor_blink(&mut from, 6.0, true, true).0);
+    }
 
     #[test]
     fn the_blink_wakes_only_at_its_edges_and_then_stops() {

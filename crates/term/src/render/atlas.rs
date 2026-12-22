@@ -200,11 +200,7 @@ impl Atlas {
         let (page_idx, x, y) = self.reserve(ctx, w, h);
         let page = &self.pages[page_idx];
 
-        let sub = ColorImage {
-            size: [w as usize, h as usize],
-            source_size: Vec2::new(w as f32, h as f32),
-            pixels,
-        };
+        let sub = ColorImage::new([w as usize, h as usize], pixels);
         ctx.tex_manager().write().set(
             page.tex,
             ImageDelta::partial([x as usize, y as usize], sub, TextureOptions::NEAREST),

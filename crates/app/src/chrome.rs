@@ -408,9 +408,26 @@ mod tests {
                 }
             }
             if let Some(b) = theme.look.bands {
+                // The text Claude Code sends with each, its own and not the
+                // theme's: plain code, then the +/- signs and syntax colours.
+                let rgb = Color32::from_rgb;
                 for band in [b.added, b.removed, b.added_word, b.removed_word, b.prompt] {
-                    assert!(contrast(theme.fg, band) >= 4.5, "{name}: text on {band:?}");
+                    let code = rgb(248, 248, 242);
+                    assert!(contrast(code, band) >= 4.5, "{name}: code on {band:?}");
                 }
+                for (ink, band) in [
+                    (rgb(120, 225, 120), b.added),
+                    (rgb(230, 219, 116), b.added),
+                    (rgb(166, 226, 46), b.added),
+                    (rgb(200, 150, 255), b.added),
+                    (rgb(225, 115, 115), b.removed),
+                    (rgb(153, 153, 153), b.prompt),
+                ] {
+                    let ratio = contrast(ink, band);
+                    assert!(ratio >= 2.5, "{name}: {ink:?} on {band:?} is {ratio}");
+                }
+                // And the two are told apart from the ground and each other.
+                assert_ne!(b.added, b.removed);
             }
         }
     }

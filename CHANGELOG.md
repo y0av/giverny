@@ -8,8 +8,13 @@
   gradient off.
 - **Themes can do more than colours.** A theme can now give the rail its own
   colours, recolour Claude Code's diffs, draw a gradient or pattern behind
-  the text, and change corners and how the selected tab is marked. The
-  existing themes keep their look.
+  the text, and change corners and how the selected tab is marked.
+- **Existing themes, touched up.** Synthwave gets a neon horizon, a darker
+  rail and a framed tab; phosphor gets faint scanlines and square corners;
+  workbench gets square corners and a solid orange tab. Synthwave,
+  workbench, monet-light, both catppuccins, riso and red-rock show Claude
+  Code's diffs in their own colours. Gruvbox's red and the gray in
+  tokyo-night and nord are easier to read.
 - **Settings fit a small window.** Long descriptions wrap instead of being
   cut, and in a narrow window the sections move to the top and each control
   goes under its label. The selected option is easier to read.

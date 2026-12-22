@@ -131,6 +131,13 @@ pub enum Pattern {
     },
     /// Horizontal lines a point thick, every `step` points.
     Scanlines { step: f32, line: Color32 },
+    /// A glow that rises to a horizon `at` of the way down, and under it a
+    /// floor of lines running to one point.
+    Horizon {
+        at: f32,
+        sky: Color32,
+        line: Color32,
+    },
 }
 
 impl Texture {
@@ -182,6 +189,12 @@ impl Texture {
                     out.push(Shape::hline(clip.x_range(), y, stroke));
                 }
             }
+            Some(Pattern::Horizon { at, sky, line }) => {
+                horizon(&mut out, area, clip, *at, sky.gamma_multiply(opacity));
+                let stroke = Stroke::new(1.0, line.gamma_multiply(opacity));
+                let y = area.min.y + area.height() * at;
+                floor(&mut out, area, clip, y, stroke);
+            }
             None => {}
         }
         out
@@ -198,10 +211,79 @@ impl Texture {
         match &self.pattern {
             Some(Pattern::Grid { line, strong, .. }) => all.extend([*line, *strong]),
             Some(Pattern::Scanlines { line, .. }) => all.push(*line),
+            Some(Pattern::Horizon { sky, line, .. }) => all.extend([*sky, *line]),
             None => {}
         }
         all
     }
+}
+
+/// The glow: nothing at a third of the way down, `sky` at the horizon.
+fn horizon(out: &mut Vec<Shape>, area: Rect, clip: Rect, at: f32, sky: Color32) {
+    let top = area.min.y + area.height() * at * 0.45;
+    let bottom = area.min.y + area.height() * at;
+    let seen = clip.intersect(Rect::from_x_y_ranges(area.x_range(), top..=bottom));
+    if !seen.is_positive() {
+        return;
+    }
+    let mut mesh = Mesh::default();
+    for y in [seen.min.y, seen.max.y] {
+        let t = (y - top) / (bottom - top).max(1.0);
+        let color = Color32::TRANSPARENT.lerp_to_gamma(sky, t.clamp(0.0, 1.0));
+        for x in [seen.min.x, seen.max.x] {
+            let pos = Pos2::new(x, y);
+            let uv = WHITE_UV;
+            mesh.vertices.push(Vertex { pos, uv, color });
+        }
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 2, 3);
+    out.push(Shape::mesh(mesh));
+}
+
+/// The floor under a horizon at `y`: lines across, closer together the
+/// further off they are, and lines that run to the middle of the horizon.
+fn floor(out: &mut Vec<Shape>, area: Rect, clip: Rect, y: f32, stroke: Stroke) {
+    const DEPTHS: [f32; 7] = [0.0, 0.05, 0.125, 0.235, 0.385, 0.59, 0.865];
+    /// Between two of the lines away from you, at the horizon.
+    const GAP: f32 = 40.0;
+    /// How much further apart they are at the bottom.
+    const SPREAD: f32 = 5.0;
+    let depth = area.max.y - y;
+    for d in DEPTHS {
+        let at = y + depth * d;
+        if clip.y_range().contains(at) {
+            out.push(Shape::hline(clip.x_range(), at, stroke));
+        }
+    }
+    let middle = area.center().x;
+    let each_side = (area.width() / 2.0 / GAP).ceil() as i32;
+    for i in -each_side..=each_side {
+        let x = i as f32 * GAP;
+        let from = Pos2::new(middle + x, y);
+        let to = Pos2::new(middle + x * SPREAD, area.max.y);
+        if let Some(seen) = cut(from, to, clip) {
+            out.push(Shape::line_segment(seen, stroke));
+        }
+    }
+}
+
+/// The part of the segment from `a` to `b` inside `r`.
+fn cut(a: Pos2, b: Pos2, r: Rect) -> Option<[Pos2; 2]> {
+    let d = b - a;
+    let (mut t0, mut t1) = (0.0_f32, 1.0_f32);
+    for (from, step, lo, hi) in [(a.x, d.x, r.min.x, r.max.x), (a.y, d.y, r.min.y, r.max.y)] {
+        if step.abs() < f32::EPSILON {
+            if from < lo || from > hi {
+                return None;
+            }
+            continue;
+        }
+        let (p, q) = ((lo - from) / step, (hi - from) / step);
+        t0 = t0.max(p.min(q));
+        t1 = t1.min(p.max(q));
+    }
+    (t0 < t1).then(|| [a + d * t0, a + d * t1])
 }
 
 impl Wash {
@@ -295,6 +377,33 @@ mod tests {
         // The same place reached by two sums: at most a rounding step apart.
         for (a, b) in last.to_array().into_iter().zip(first.to_array()) {
             assert!(a.abs_diff(b) <= 1, "{last:?} vs {first:?}");
+        }
+    }
+
+    /// Nothing a texture draws leaves the piece it was asked for: the margins
+    /// are painted without a clip.
+    #[test]
+    fn a_horizon_stays_inside_its_piece() {
+        let texture = Texture {
+            wash: None,
+            pattern: Some(Pattern::Horizon {
+                at: 0.7,
+                sky: Color32::RED,
+                line: Color32::RED,
+            }),
+        };
+        let area = Rect::from_min_max(Pos2::ZERO, Pos2::new(900.0, 600.0));
+        for clip in [
+            area,
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(8.0, 600.0)),
+            Rect::from_min_max(Pos2::new(100.0, 500.0), Pos2::new(400.0, 600.0)),
+        ] {
+            let shapes = texture.shapes(area, clip, 1.0);
+            assert!(!shapes.is_empty());
+            for s in shapes {
+                let seen = s.visual_bounding_rect();
+                assert!(clip.expand(1.0).contains_rect(seen), "{seen:?} in {clip:?}");
+            }
         }
     }
 

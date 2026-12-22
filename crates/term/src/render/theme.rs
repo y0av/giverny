@@ -7,7 +7,7 @@ use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor, Rgb};
 use egui::Color32;
 
-use super::look::{Bands, Form, Look, Rail, Selected, Texture, Wash};
+use super::look::{Bands, Form, Look, Pattern, Rail, Selected, Texture, Wash};
 
 #[derive(Debug, Clone)]
 pub struct Theme {
@@ -95,7 +95,10 @@ impl Theme {
             ],
             accent: None,
             mono: None,
-            look: Look::default(),
+            look: Look {
+                bands: Some(bands(0x2f5a34, 0x7a3027, 0x3d7043, 0x9c4034, 0x435a6e)),
+                ..Look::default()
+            },
         }
     }
 
@@ -142,7 +145,7 @@ impl Theme {
             0x1a1b26,
             [
                 0x15161e, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff, 0xa9b1d6,
-                0x414868, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff, 0xc0caf5,
+                0x636da6, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff, 0xc0caf5,
             ],
         )
     }
@@ -155,7 +158,7 @@ impl Theme {
             0xebdbb2,
             0x282828,
             [
-                0x282828, 0xcc241d, 0x98971a, 0xd79921, 0x458588, 0xb16286, 0x689d6a, 0xa89984,
+                0x282828, 0xfb4934, 0x98971a, 0xd79921, 0x458588, 0xb16286, 0x689d6a, 0xa89984,
                 0x928374, 0xfb4934, 0xb8bb26, 0xfabd2f, 0x83a598, 0xd3869b, 0x8ec07c, 0xebdbb2,
             ],
         )
@@ -170,23 +173,29 @@ impl Theme {
             0x2e3440,
             [
                 0x3b4252, 0xbf616a, 0xa3be8c, 0xebcb8b, 0x81a1c1, 0xb48ead, 0x88c0d0, 0xe5e9f0,
-                0x4c566a, 0xbf616a, 0xa3be8c, 0xebcb8b, 0x81a1c1, 0xb48ead, 0x8fbcbb, 0xeceff4,
+                0x7b88a1, 0xbf616a, 0xa3be8c, 0xebcb8b, 0x81a1c1, 0xb48ead, 0x8fbcbb, 0xeceff4,
             ],
         )
     }
 
     /// Catppuccin Mocha.
     pub fn catppuccin() -> Self {
-        Theme::from_hex(
-            0x1e1e2e,
-            0xcdd6f4,
-            0xf5e0dc,
-            0x1e1e2e,
-            [
-                0x45475a, 0xf38ba8, 0xa6e3a1, 0xf9e2af, 0x89b4fa, 0xf5c2e7, 0x94e2d5, 0xbac2de,
-                0x585b70, 0xf38ba8, 0xa6e3a1, 0xf9e2af, 0x89b4fa, 0xf5c2e7, 0x94e2d5, 0xa6adc8,
-            ],
-        )
+        Theme {
+            look: Look {
+                bands: Some(bands(0x2f4a3b, 0x5a2f42, 0x42694f, 0x7d3f59, 0x363749)),
+                ..Look::default()
+            },
+            ..Theme::from_hex(
+                0x1e1e2e,
+                0xcdd6f4,
+                0xf5e0dc,
+                0x1e1e2e,
+                [
+                    0x45475a, 0xf38ba8, 0xa6e3a1, 0xf9e2af, 0x89b4fa, 0xf5c2e7, 0x94e2d5, 0xbac2de,
+                    0x585b70, 0xf38ba8, 0xa6e3a1, 0xf9e2af, 0x89b4fa, 0xf5c2e7, 0x94e2d5, 0xa6adc8,
+                ],
+            )
+        }
     }
 
     /// Catppuccin Mocha as the Colloid GTK theme wears it on a GNOME desktop:
@@ -196,6 +205,10 @@ impl Theme {
         let mauve = hex(0xcba6f7);
         Theme {
             accent: Some(mauve),
+            look: Look {
+                bands: Some(bands(0x2f4a3b, 0x5a2f42, 0x42694f, 0x7d3f59, 0x363749)),
+                ..Look::default()
+            },
             selection_bg: Color32::from_rgba_unmultiplied(0xcb, 0xa6, 0xf7, 70),
             ..Theme::from_hex(
                 0x1e1e2e,
@@ -215,6 +228,20 @@ impl Theme {
     pub fn phosphor() -> Self {
         Theme {
             mono: Some(hex(0xffb000)),
+            look: Look {
+                texture: Texture {
+                    pattern: Some(Pattern::Scanlines {
+                        step: 3.0,
+                        line: tint(0xffb000, 9),
+                    }),
+                    ..Texture::default()
+                },
+                form: Form {
+                    round: Some(0.0),
+                    ..Form::default()
+                },
+                ..Look::default()
+            },
             ..Theme::from_hex(
                 0x120b00,
                 0xffb000,
@@ -244,22 +271,71 @@ impl Theme {
 
     /// Neon on a violet sky.
     pub fn synthwave() -> Self {
-        Theme::from_hex(
-            0x1a0b2e,
-            0xf4e6ff,
-            0xff3fd0,
-            0x1a0b2e,
-            [
-                0x2a1648, 0xff3864, 0x36f9b4, 0xffe45e, 0x5d5dff, 0xff3fd0, 0x36d9f9, 0xd8c8f0,
-                0x7a66a6, 0xff6b8b, 0x72ffd0, 0xfff08a, 0x8a8aff, 0xff7ae0, 0x72ecff, 0xffffff,
-            ],
-        )
+        Theme {
+            look: Look {
+                rail: Some(Rail {
+                    bg: hex(0x10061f),
+                    fg: hex(0xf4e6ff),
+                    accent: hex(0x36d9f9),
+                    well: hex(0x1a0b2e),
+                    cats: None,
+                    texture: Texture {
+                        wash: Some(Wash {
+                            angle: 180.0,
+                            stops: vec![(0.5, Color32::TRANSPARENT), (1.0, tint(0xff3fd0, 28))],
+                        }),
+                        pattern: None,
+                    },
+                }),
+                bands: Some(bands(0x0b5058, 0x6a1048, 0x0f6a74, 0x961c68, 0x3a2a50)),
+                texture: Texture {
+                    wash: None,
+                    pattern: Some(Pattern::Horizon {
+                        at: 0.7,
+                        sky: tint(0xff3fd0, 43),
+                        line: tint(0xff3fd0, 51),
+                    }),
+                },
+                form: Form {
+                    line: 2.0,
+                    selected: Selected::Outline {
+                        fill: hex(0x2a0f45),
+                        edge: hex(0xff3fd0),
+                        text: hex(0xffffff),
+                    },
+                    ..Form::default()
+                },
+            },
+            ..Theme::from_hex(
+                0x1a0b2e,
+                0xf4e6ff,
+                0xff3fd0,
+                0x1a0b2e,
+                [
+                    0x2a1648, 0xff3864, 0x36f9b4, 0xffe45e, 0x5d5dff, 0xff3fd0, 0x36d9f9, 0xd8c8f0,
+                    0x7a66a6, 0xff6b8b, 0x72ffd0, 0xfff08a, 0x8a8aff, 0xff7ae0, 0x72ecff, 0xffffff,
+                ],
+            )
+        }
     }
 
     /// Amiga Workbench 1.3: blue, white, black, and orange for what matters.
     pub fn workbench() -> Self {
         Theme {
             accent: Some(hex(0xff8800)),
+            look: Look {
+                bands: Some(bands(0x0b5d3b, 0x8a2a1a, 0x0f7048, 0xac3a22, 0x003a78)),
+                form: Form {
+                    round: Some(0.0),
+                    line: 2.0,
+                    selected: Selected::Fill {
+                        fill: hex(0xff8800),
+                        text: hex(0x000022),
+                    },
+                    ..Form::default()
+                },
+                ..Look::default()
+            },
             ..Theme::from_hex(
                 0x0055aa,
                 0xffffff,
@@ -275,41 +351,49 @@ impl Theme {
 
     /// Risograph fluorescent inks on black paper.
     pub fn riso() -> Self {
-        Theme::from_hex(
-            0x16130f,
-            0xf2ece0,
-            0xff48b0,
-            0x16130f,
-            [
-                0x26211b, 0xff6c2f, 0x2fc47a, 0xffe800, 0x4a86e8, 0xff48b0, 0x3fc1c9, 0xd8d0c2,
-                0x7a7264, 0xff8a5c, 0x5fe09a, 0xfff066, 0x7aa8ff, 0xff7cc8, 0x6fe0e6, 0xfffaf0,
-            ],
-        )
+        Theme {
+            look: Look {
+                bands: Some(bands(0x1a5638, 0x7d1c54, 0x22704a, 0xa3286c, 0x3a342b)),
+                ..Look::default()
+            },
+            ..Theme::from_hex(
+                0x16130f,
+                0xf2ece0,
+                0xff48b0,
+                0x16130f,
+                [
+                    0x26211b, 0xff6c2f, 0x2fc47a, 0xffe800, 0x4a86e8, 0xff48b0, 0x3fc1c9, 0xd8d0c2,
+                    0x7a7264, 0xff8a5c, 0x5fe09a, 0xfff066, 0x7aa8ff, 0xff7cc8, 0x6fe0e6, 0xfffaf0,
+                ],
+            )
+        }
     }
 
     /// Pastels on terracotta: the ground is the colour, not a tint of black.
     /// Red Rock by Mark Badolato, from iTerm2-Color-Schemes (MIT).
     pub fn red_rock() -> Self {
-        Theme::from_hex(
-            0x672a20,
-            0xfff0dc,
-            0xf7bd55,
-            0x672a20,
-            [
-                0xd9c7bb, 0xffa18b, 0x91d7a7, 0xf5d06f, 0x94c9ee, 0xe7a9d3, 0x87ddd7, 0xfff0dc,
-                0xe6d5ca, 0xffb5a1, 0xaae1ba, 0xffe08e, 0xb0d8f3, 0xefc0de, 0xa7e8e2, 0xfffaf2,
-            ],
-        )
+        Theme {
+            look: Look {
+                bands: Some(bands(0x2f5038, 0x3f0d1c, 0x40694c, 0x741a34, 0x4a1b14)),
+                ..Look::default()
+            },
+            ..Theme::from_hex(
+                0x672a20,
+                0xfff0dc,
+                0xf7bd55,
+                0x672a20,
+                [
+                    0xd9c7bb, 0xffa18b, 0x91d7a7, 0xf5d06f, 0x94c9ee, 0xe7a9d3, 0x87ddd7, 0xfff0dc,
+                    0xe6d5ca, 0xffb5a1, 0xaae1ba, 0xffe08e, 0xb0d8f3, 0xefc0de, 0xa7e8e2, 0xfffaf2,
+                ],
+            )
+        }
     }
 
     /// Infrared film, where leaves come out crimson: a magenta ground beside a
     /// petrol rail, everything round.
     pub fn infrared_two() -> Self {
         let turquoise = hex(0x4fe0d0);
-        let tint = |v: u32, a: u8| {
-            let c = hex(v);
-            Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
-        };
         Theme {
             accent: Some(turquoise),
             look: Look {
@@ -327,13 +411,7 @@ impl Theme {
                         pattern: None,
                     },
                 }),
-                bands: Some(Bands {
-                    added: hex(0x0d5558),
-                    removed: hex(0x8c1a34),
-                    added_word: hex(0x116c6e),
-                    removed_word: hex(0xb8264a),
-                    prompt: hex(0x56273e),
-                }),
+                bands: Some(bands(0x0d5558, 0x8c1a34, 0x116c6e, 0xb8264a, 0x56273e)),
                 texture: Texture {
                     wash: Some(Wash {
                         angle: 160.0,
@@ -628,6 +706,24 @@ impl Theme {
 
 fn hex(v: u32) -> Color32 {
     Color32::from_rgb((v >> 16) as u8, (v >> 8 & 0xff) as u8, (v & 0xff) as u8)
+}
+
+/// `v` at alpha `a`.
+fn tint(v: u32, a: u8) -> Color32 {
+    let c = hex(v);
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+/// Every colour here goes under the light text Claude Code's dark theme
+/// sends with the band, whatever the theme's own text is.
+fn bands(added: u32, removed: u32, added_word: u32, removed_word: u32, prompt: u32) -> Bands {
+    Bands {
+        added: hex(added),
+        removed: hex(removed),
+        added_word: hex(added_word),
+        removed_word: hex(removed_word),
+        prompt: hex(prompt),
+    }
 }
 
 /// `t` of the way from `a` to `b`, per channel.

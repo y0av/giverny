@@ -256,7 +256,7 @@ pub const SETTINGS: &[SettingDef] = &[
         label: "theme texture",
         section: Section::Appearance,
         doc: "Draw the gradient or pattern a theme has behind its text; off leaves a flat colour.",
-        note: &["Only some themes have one: infrared-two."],
+        note: &["Only some themes have one: infrared-two, synthwave, phosphor."],
         needs_restart: false,
         kind: Kind::Bool { default: true },
     },

@@ -21,6 +21,29 @@ use crate::management_live::ManagementLive;
 
 pub use giverny_core::agent::AgentState as ClaudeState;
 
+/// The terminals on screen: what "you are looking at it" means for a done
+/// marker. One, or every terminal of a split row.
+#[derive(Debug, Clone, Default)]
+pub struct Shown(pub Vec<TabId>);
+
+impl Shown {
+    pub fn contains(&self, id: TabId) -> bool {
+        self.0.contains(&id)
+    }
+}
+
+impl From<Option<TabId>> for Shown {
+    fn from(id: Option<TabId>) -> Self {
+        Shown(id.into_iter().collect())
+    }
+}
+
+impl From<Vec<TabId>> for Shown {
+    fn from(ids: Vec<TabId>) -> Self {
+        Shown(ids)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ClaudeTab {
     pub state: ClaudeState,
@@ -56,6 +79,9 @@ pub struct ClaudeTab {
     /// what a registry entry's `statusUpdatedAt` is told apart by, older
     /// than what the hooks said or newer.
     heard_at_ms: u64,
+    /// Times the agent came to rest: a session started, a turn ended. What
+    /// parking counts idleness from (`park`).
+    rests: u64,
     seen_in_scan: bool,
 }
 
@@ -84,6 +110,12 @@ fn cap_history(prompts: &mut Vec<String>) {
 }
 
 impl ClaudeTab {
+    /// Times this tab's agent came to rest: a session started or a turn
+    /// ended. Not a notification at rest, nor anything else said in between.
+    pub fn rests(&self) -> u64 {
+        self.rests
+    }
+
     /// Something this session started still works while the agent waits at
     /// its prompt: a background shell or delegated work. What the rail's
     /// three dots say.
@@ -361,6 +393,12 @@ pub struct ClaudeWatch {
     /// `claude` on PATH) reads as infinitely old and would be retried on every
     /// tick forever.
     attempted: Arc<Mutex<HashMap<PathBuf, Instant>>>,
+    /// Accounts whose last refresh ran and left the numbers where they were:
+    /// signed out, or a Claude Code that no longer fetches them for
+    /// `-p /usage`. The sweep leaves them alone, since asking every few
+    /// minutes would only start the same useless `claude` again; the rail's
+    /// refresh button still asks.
+    no_change: Arc<Mutex<HashSet<PathBuf>>>,
     /// Set by a refresh thread when it finishes, so the panel picks up the new
     /// numbers on the next frame instead of waiting out the read interval.
     cache_dirty: Arc<AtomicBool>,
@@ -382,7 +420,7 @@ pub struct ClaudeWatch {
     /// Second launches asking this window to come forward, each the
     /// connection to answer ([`hooks::spawn_listener`]).
     #[cfg(unix)]
-    raise_rx: Receiver<std::os::unix::net::UnixStream>,
+    raise_rx: Receiver<(std::os::unix::net::UnixStream, hooks::Ask)>,
     last_scan: Instant,
     /// The last registry scan, and whether every live session predates the
     /// settings file. Both are filesystem work — for an account inside WSL,
@@ -704,6 +742,7 @@ impl ClaudeWatch {
         let mut watch = ClaudeWatch {
             refreshing: Arc::new(Mutex::new(HashSet::new())),
             attempted: Arc::new(Mutex::new(HashMap::new())),
+            no_change: Arc::new(Mutex::new(HashSet::new())),
             cache_dirty: Arc::new(AtomicBool::new(false)),
             hooks_installed: Self::check_installed(&profiles),
             profiles,
@@ -857,11 +896,11 @@ impl ClaudeWatch {
         Some(wsl::canonical_config_dir(&reported, &known).unwrap_or(reported))
     }
 
-    /// Apply one hook message. `active` = the currently focused tab.
+    /// Apply one hook message. `active` = the terminals on screen.
     pub fn handle_msg(
         &mut self,
         msg: &RelayMsg,
-        active: Option<TabId>,
+        active: impl Into<Shown>,
         tab_title: &str,
         effects: &mut WatchEffects,
     ) {
@@ -893,7 +932,7 @@ impl ClaudeWatch {
         if account.is_some() {
             entry.account = account;
         }
-        let is_active = active == Some(tab_id);
+        let is_active = active.into().contains(tab_id);
         // A worker's tool call, or the session's own launch of one: the
         // tab's management-panel table, made if it has none, reads the disk
         // now.
@@ -930,6 +969,7 @@ impl ClaudeWatch {
             }
             Some("SessionStart") => {
                 entry.state = ClaudeState::Idle;
+                entry.rests += 1;
                 entry.agents = false;
                 entry.before_compact = None;
                 entry.set_session(
@@ -997,6 +1037,7 @@ impl ClaudeWatch {
             }
             Some("Stop") => {
                 entry.before_compact = None;
+                entry.rests += 1;
                 entry.state = if is_active {
                     ClaudeState::Idle
                 } else {
@@ -1052,9 +1093,10 @@ impl ClaudeWatch {
     pub fn tick(
         &mut self,
         shell_pids: &HashMap<TabId, u32>,
-        active: Option<TabId>,
+        active: impl Into<Shown>,
         titles: &HashMap<TabId, String>,
     ) -> WatchEffects {
+        let active: Shown = active.into();
         let mut effects = WatchEffects::default();
         self.remember_peaks();
 
@@ -1070,7 +1112,7 @@ impl ClaudeWatch {
             let title = Self::tab_id_of(msg)
                 .and_then(|id| titles.get(&id).cloned())
                 .unwrap_or_else(|| "tab".into());
-            self.handle_msg(msg, active, &title, &mut effects);
+            self.handle_msg(msg, active.clone(), &title, &mut effects);
         }
         self.hooks_drained = drained;
         // An empty title map is a workspace not built yet, not one with no
@@ -1096,7 +1138,7 @@ impl ClaudeWatch {
                         live.iter()
                             .any(|s| &s.config_dir == dir && s.entry.pid == *pid)
                     });
-                    self.merge_scan(shell_pids, active, &mut effects);
+                    self.merge_scan(shell_pids, active.clone(), &mut effects);
                 }
                 Err(crossbeam_channel::TryRecvError::Disconnected) => self.scan_rx = None,
                 Err(crossbeam_channel::TryRecvError::Empty) => {}
@@ -1168,9 +1210,10 @@ impl ClaudeWatch {
     fn merge_scan(
         &mut self,
         shell_pids: &HashMap<TabId, u32>,
-        active: Option<TabId>,
+        active: impl Into<Shown>,
         effects: &mut WatchEffects,
     ) {
+        let active: Shown = active.into();
         for tab in self.tabs.values_mut() {
             tab.seen_in_scan = false;
         }
@@ -1265,7 +1308,7 @@ impl ClaudeWatch {
                 // seen already, as a `Stop` there would have it.
                 if entry.state == ClaudeState::DoneUnseen
                     && was != ClaudeState::DoneUnseen
-                    && active == Some(tab_id)
+                    && active.contains(tab_id)
                 {
                     entry.state = ClaudeState::Idle;
                 }
@@ -1609,6 +1652,14 @@ impl ClaudeWatch {
         let now = jiff::Timestamp::now();
         for acc in &self.accounts {
             if !force {
+                if self
+                    .no_change
+                    .lock()
+                    .unwrap()
+                    .contains(&acc.profile.config_dir)
+                {
+                    continue;
+                }
                 let age = acc
                     .usage
                     .as_ref()
@@ -1641,16 +1692,32 @@ impl ClaudeWatch {
             .insert(config_dir.clone(), Instant::now());
         let busy = Arc::clone(&self.refreshing);
         let dirty = Arc::clone(&self.cache_dirty);
+        let no_change = Arc::clone(&self.no_change);
         let _ = std::thread::Builder::new()
             .name("giverny usage refresh".into())
             .spawn(move || {
                 match usage::refresh_via_cli(&config_dir) {
-                    Ok(()) => {
+                    Ok(usage::Refreshed::Yes) => {
                         tracing::info!("usage refreshed for {}", config_dir.display());
+                        no_change.lock().unwrap().remove(&config_dir);
                         // Show the new numbers without waiting for the timer.
                         dirty.store(true, Ordering::Relaxed);
                     }
-                    Err(err) => tracing::info!("usage refresh skipped: {err}"),
+                    Ok(usage::Refreshed::NoChange) => {
+                        // Said once: the sweep does not ask again.
+                        if no_change.lock().unwrap().insert(config_dir.clone()) {
+                            tracing::info!(
+                                "usage refresh: claude -p /usage left the numbers for {} \
+                                 where they were (signed out, or a Claude Code that no \
+                                 longer fetches them); not asking again until the \
+                                 refresh button is pressed",
+                                config_dir.display()
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        tracing::info!("usage refresh skipped for {}: {err}", config_dir.display())
+                    }
                 }
                 busy.lock().unwrap().remove(&config_dir);
             });
@@ -2034,6 +2101,7 @@ impl ClaudeWatch {
             prompts_found: crossbeam_channel::unbounded(),
             refreshing: Arc::new(Mutex::new(HashSet::new())),
             attempted: Arc::new(Mutex::new(HashMap::new())),
+            no_change: Arc::new(Mutex::new(HashSet::new())),
             cache_dirty: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -2056,7 +2124,7 @@ impl ClaudeWatch {
 
     /// Second launches waiting for this window to come forward and say so.
     #[cfg(unix)]
-    pub fn raise_requests(&self) -> Vec<std::os::unix::net::UnixStream> {
+    pub fn raise_requests(&self) -> Vec<(std::os::unix::net::UnixStream, hooks::Ask)> {
         self.raise_rx.try_iter().collect()
     }
 }
@@ -3874,6 +3942,30 @@ mod tests {
         // Aged out and never asked, or asked long enough ago.
         assert!(ClaudeWatch::refresh_due(10, None, 10));
         assert!(ClaudeWatch::refresh_due(45, mins(11), 10));
+    }
+
+    #[test]
+    fn the_sweep_leaves_an_account_a_refresh_could_not_move_alone() {
+        let mut w = ClaudeWatch::for_tests();
+        let dir = PathBuf::from("/tmp/giverny-test-no-change");
+        w.accounts.push(AccountPanel {
+            profile: Profile {
+                name: "acct".into(),
+                config_dir: dir.clone(),
+                email: None,
+                account_uuid: None,
+            },
+            usage: None,
+            live: None,
+            peak: HashMap::new(),
+            statusline_on: false,
+        });
+        // No numbers at all, never asked: due, but for the last run having
+        // left them where they were.
+        w.no_change.lock().unwrap().insert(dir.clone());
+        w.refresh_stale_usage(10, false);
+        assert!(!w.attempted.lock().unwrap().contains_key(&dir), "not asked");
+        assert!(!w.refresh_in_flight());
     }
 
     #[test]

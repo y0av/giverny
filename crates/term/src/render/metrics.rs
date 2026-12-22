@@ -16,13 +16,23 @@ pub const SYNTH_BOLD: u8 = 1 << 0;
 pub const SYNTH_ITALIC: u8 = 1 << 1;
 
 /// Default primary family candidates, tried in order before generic monospace.
+/// The tail is each desktop's own default, so a stock install of any of them
+/// finds one: DejaVu on Ubuntu, Hack on KDE Plasma, Noto Sans Mono on Fedora,
+/// Liberation Mono on most of the rest. The Nerd Font build of Fira Code has
+/// its own family name, which "Fira Code" does not match.
 const PRIMARY_CANDIDATES: &[&str] = &[
     "JetBrainsMono Nerd Font Mono",
     "JetBrainsMono Nerd Font",
     "JetBrains Mono",
+    "FiraCode Nerd Font Mono",
+    "FiraCode Nerd Font",
     "Fira Code",
     "Cascadia Code",
     "DejaVu Sans Mono",
+    "Hack",
+    "Noto Sans Mono",
+    "Liberation Mono",
+    "Adwaita Mono",
 ];
 
 /// Fallback faces appended after the primary family styles: symbols first,
@@ -43,6 +53,13 @@ const FALLBACK_CANDIDATES: &[&str] = &[
     "Noto Sans Arabic",
     "DejaVu Sans Mono",
     "DejaVu Sans",
+    // Fedora ships no DejaVu: its generic face for box drawing and the rest.
+    "Noto Sans Mono",
+    // Noto Sans Mono has no braille, so Claude Code's spinner had no face on
+    // Fedora. Adwaita Mono, its default monospace, does; Noto Sans Symbols 2
+    // covers braille and the arrows and dingbats where no Adwaita is.
+    "Adwaita Mono",
+    "Noto Sans Symbols 2",
     // Every name above is a Linux one. On a Mac with none of them the
     // primary resolves to fontdb's generic monospace, Courier New, which has
     // no ❯, ☐ or ✔, so Claude Code's pointer and checkboxes drew as blanks.
@@ -68,6 +85,22 @@ const HEBREW_BOLD: &[u8] = include_bytes!("../../fonts/CascadiaMono-Bold.ttf");
 /// change how text that looked fine yesterday looks today.
 pub fn is_hebrew(c: char) -> bool {
     matches!(c, '\u{0590}'..='\u{05FF}' | '\u{FB1D}'..='\u{FB4F}')
+}
+
+/// Some installed monospaced face, nearest to an upright regular, for when
+/// none of the named candidates exist. Ties go to the alphabetically first
+/// family so the pick is the same on every launch.
+fn any_monospace(db: &Database) -> Option<fontdb::ID> {
+    db.faces()
+        .filter(|f| f.monospaced)
+        .min_by_key(|f| {
+            let off_weight = (f.weight.0 as i32 - Weight::NORMAL.0 as i32).abs();
+            let slanted = f.style != Style::Normal;
+            let stretched = f.stretch != Stretch::Normal;
+            let family = f.families.first().map(|(n, _)| n.clone());
+            (slanted, stretched, off_weight, family)
+        })
+        .map(|f| f.id)
 }
 
 /// One loaded font face (owned bytes + collection index).
@@ -134,7 +167,11 @@ impl FontSet {
             })
         };
 
+        // fontdb's generic monospace is Courier New, which no stock Linux
+        // desktop has; with none of the names above either, it used to panic
+        // at startup. Any monospaced face beats that.
         let regular_id = query(Weight::NORMAL, Style::Normal, &families)
+            .or_else(|| any_monospace(db))
             .ok_or_else(|| anyhow::anyhow!("no usable monospace font found on this system"))?;
 
         let mut seen: HashSet<fontdb::ID> = HashSet::new();
@@ -505,6 +542,16 @@ mod tests {
         let cell = advance.round() as u32 + 2;
         assert_eq!(s.centring(regular, 20.0, cell), 1.0);
         assert_eq!(s.centring(0, 20.0, cell), 0.0, "other faces stay put");
+    }
+
+    #[test]
+    fn a_system_with_none_of_the_named_faces_still_loads() {
+        // Stock Fedora KDE: no candidate by name and no Courier New. The
+        // bundled Cascadia Mono stands in for whatever monospace it has.
+        let mut db = Database::new();
+        db.load_font_data(HEBREW_REGULAR.to_vec());
+        let s = FontSet::load_from_db(&db, None).expect("falls back to any monospace face");
+        assert_eq!(s.primary().family, "Cascadia Mono");
     }
 
     #[test]

@@ -1757,8 +1757,8 @@ pub fn show(
     let min_h = row_h * 1.5;
     let max_h = (ui.available_height() * 0.5).max(row_h * 3.0);
     let fit = want.clamp(min_h, max_h);
-    let id = egui::Id::new(("management_panel", tab));
-    follow_rows(ui.ctx(), id, &mut view.fit, fit);
+    let id = egui::Id::unique(("management_panel", tab));
+    follow_rows(ui, id, &mut view.fit, fit);
 
     let mut clicked = None;
     egui::Panel::bottom(id)
@@ -1779,8 +1779,11 @@ pub fn show(
             let outer = ui;
             let mut inner = outer.new_child(egui::UiBuilder::new().max_rect(grid));
             let ui = &mut inner;
+            // No least height of its own: egui's 64 points made a pane of a row
+            // or two taller than its rows, which follow_rows took for a drag.
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
+                .min_scrolled_height(0.0)
                 .show(ui, |ui| {
                     let drew = draw_table(
                         ui,
@@ -1835,7 +1838,12 @@ fn pane_height(rows: usize, row_h: f32, gap: f32, margin: f32) -> f32 {
 /// the first time, so a pane opened with three rows would stay three rows
 /// tall. `fit` is the height the pane last sized itself to; a stored
 /// height that differs from it is the user's, and from then on theirs.
-fn follow_rows(ctx: &egui::Context, id: egui::Id, fit: &mut Option<f32>, want: f32) {
+///
+/// `salt` is what the panel was made with: egui keeps its height under that
+/// and the `ui` it is shown in.
+fn follow_rows(ui: &Ui, salt: egui::Id, fit: &mut Option<f32>, want: f32) {
+    let ctx = ui.ctx();
+    let id = ui.scope_id().with_salt(egui::IdSalt::new(salt));
     let stored = egui::containers::panel::PanelState::load(ctx, id).map(|s| s.size().y);
     match (stored, *fit) {
         // First sight: default_size applies.
@@ -2496,6 +2504,74 @@ mod tests {
             "tokens": tokens,
         }))
         .expect("a row")
+    }
+
+    /// Two terminals of a split, each drawn in its own half: each pane sits
+    /// at the bottom of its own terminal and leaves the other's alone, and
+    /// the one whose session has no agents gives up none of its height.
+    #[test]
+    fn a_split_gives_each_terminal_its_own_pane() {
+        use crate::test_frame::RunFrame;
+        use giverny_term::render::theme::Theme;
+        let ctx = egui::Context::default();
+        let mut shared = RenderShared::new(Theme::monet_dark(), 13.0).expect("a monospace font");
+        let chrome = Chrome::from_theme(&Theme::monet_dark());
+        let mut views = Views::default();
+        let tracker = |rows: Vec<SubagentRow>| -> Tracker {
+            serde_json::from_value(serde_json::json!({ "rows": rows })).expect("a tracker")
+        };
+        let one = tracker(vec![row("a", false, Some("left"), T0, 10)]);
+        let three = tracker(vec![
+            row("b", false, Some("right"), T0, 10),
+            row("c", false, Some("right too"), T0, 10),
+            row("d", true, Some("right as well"), T0, 10),
+        ]);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 600.0));
+        let (left, right) = screen.split_left_right_at_fraction(0.5);
+        let mut draw = |panes: [(TabId, Option<&Tracker>); 2]| {
+            let mut left_over = Vec::new();
+            for _ in 0..3 {
+                left_over.clear();
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                let _ = ctx.run_frame(input, |ui| {
+                    for ((tab, tracker), half) in panes.iter().zip([left, right]) {
+                        let mut child = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(half)
+                                .id_salt(("pane", tab.0))
+                                .layout(egui::Layout::top_down(egui::Align::Min)),
+                        );
+                        show(
+                            &mut views,
+                            *tab,
+                            *tracker,
+                            None,
+                            None,
+                            &ManagementPanelConfig::default(),
+                            &chrome,
+                            &mut shared,
+                            &mut child,
+                        );
+                        left_over.push(child.available_rect_before_wrap());
+                    }
+                });
+            }
+            (left_over[0], left_over[1])
+        };
+        let (l, r) = draw([(TabId(1), Some(&one)), (TabId(2), Some(&three))]);
+        assert!(l.height() < left.height() && r.height() < l.height());
+        assert_eq!((l.x_range(), l.top()), (left.x_range(), left.top()));
+        assert_eq!((r.x_range(), r.top()), (right.x_range(), right.top()));
+        // A session with no agents: the terminal has all of its half.
+        let (l, r2) = draw([(TabId(3), None), (TabId(2), Some(&three))]);
+        assert_eq!(l, left);
+        assert_eq!(r2, r);
+        // More agents in the left one: its pane grows with them.
+        let (l, _) = draw([(TabId(1), Some(&three)), (TabId(2), Some(&three))]);
+        assert_eq!(l.height(), r.height());
     }
 
     #[test]

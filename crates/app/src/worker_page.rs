@@ -97,6 +97,8 @@ pub struct TranscriptView {
 pub struct Drawn {
     /// The "back" button was clicked.
     pub back: bool,
+    /// It was clicked, or a drag began on it.
+    pub pressed: bool,
     /// Where the page is: the terminal's area.
     pub rect: Rect,
 }
@@ -244,6 +246,7 @@ impl WorkerPage {
         let shown = self.page.show(ui, shared, bg, (&marks, labels, fill));
         Drawn {
             back: shown.button_pressed,
+            pressed: shown.response.clicked() || shown.response.drag_started(),
             rect: shown.response.rect,
         }
     }

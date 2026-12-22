@@ -1,24 +1,31 @@
 //! Giverny — a native terminal built around Claude Code.
 
+mod blur;
 mod capture;
 mod chrome;
 mod claude_watch;
 mod codex_watch;
 mod desktop;
 mod icon;
+mod ime;
 mod keymap;
 mod list_hide;
 mod management_live;
 mod management_panel;
 mod oom;
 mod overlays;
+mod panes;
+mod park;
 mod paste_image;
 mod prompt_bar;
+mod prompt_copy;
 mod rail;
 mod row_open;
 mod settings_ui;
 mod splash;
 mod taskbar;
+#[cfg(test)]
+mod test_frame;
 mod titlebar;
 mod translucency;
 mod update;
@@ -26,6 +33,7 @@ mod view_header;
 mod walk;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
 mod wayland_dnd;
+mod windows;
 mod worker_page;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
 mod wslg;
@@ -97,22 +105,42 @@ fn theme_for(name: &str) -> Theme {
     Theme::by_name(name)
 }
 
-/// `outer` less `hole`, as up to four rects that tile it without overlapping:
-/// full-width bands above and below, and the sides between them.
-fn around(outer: egui::Rect, hole: Option<egui::Rect>) -> Vec<egui::Rect> {
-    let Some(hole) = hole.map(|h| h.intersect(outer)).filter(|h| h.is_positive()) else {
-        return vec![outer];
-    };
-    let x = outer.x_range();
-    [
-        egui::Rect::from_x_y_ranges(x, outer.top()..=hole.top()),
-        egui::Rect::from_x_y_ranges(x, hole.bottom()..=outer.bottom()),
-        egui::Rect::from_x_y_ranges(outer.left()..=hole.left(), hole.y_range()),
-        egui::Rect::from_x_y_ranges(hole.right()..=outer.right(), hole.y_range()),
-    ]
-    .into_iter()
-    .filter(|r| r.is_positive())
-    .collect()
+/// `outer` less the `holes`, as rects that tile it without overlapping:
+/// the area cut into horizontal bands at every hole's top and bottom, and
+/// each band into the spans no hole covers. One hole gives the full-width
+/// bands above and below it and the two sides between; a split gives the
+/// gaps between its terminals too.
+fn around(outer: egui::Rect, holes: &[egui::Rect]) -> Vec<egui::Rect> {
+    let holes: Vec<egui::Rect> = holes
+        .iter()
+        .map(|h| h.intersect(outer))
+        .filter(|h| h.is_positive())
+        .collect();
+    let mut ys = vec![outer.top(), outer.bottom()];
+    for h in &holes {
+        ys.push(h.top());
+        ys.push(h.bottom());
+    }
+    ys.sort_by(f32::total_cmp);
+    ys.dedup();
+    let mut out = Vec::new();
+    for band in ys.windows(2) {
+        let (y0, y1) = (band[0], band[1]);
+        let mut spans: Vec<(f32, f32)> = holes
+            .iter()
+            .filter(|h| h.top() <= y0 && h.bottom() >= y1)
+            .map(|h| (h.left(), h.right()))
+            .collect();
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut x = outer.left();
+        for (l, r) in spans.into_iter().chain([(outer.right(), outer.right())]) {
+            if l > x {
+                out.push(egui::Rect::from_x_y_ranges(x..=l, y0..=y1));
+            }
+            x = x.max(r);
+        }
+    }
+    out.into_iter().filter(|r| r.is_positive()).collect()
 }
 
 /// The opacity backgrounds are painted at: the configured one in a window
@@ -350,6 +378,7 @@ fn wgpu_adapter(backends: Option<eframe::wgpu::Backends>) -> Option<eframe::wgpu
         power_preference: setup.power_preference,
         compatible_surface: None,
         force_fallback_adapter: false,
+        ..Default::default()
     };
     pollster::block_on(instance.request_adapter(&options))
         .ok()
@@ -692,6 +721,7 @@ fn main() -> eframe::Result {
     if see_through {
         viewport = viewport.with_transparent(true);
     }
+    blur::install(see_through && launch_cfg.window.blur);
     if let (true, Some([x, y, w, h])) = (open_laid, work_area) {
         viewport = viewport.with_position([x, y]).with_inner_size([w, h]);
     }
@@ -831,8 +861,8 @@ impl ComingForward {
 const SECOND_WINDOW_ENV: &str = "GIVERNY_SECOND_WINDOW";
 
 /// One Giverny per relay socket: when one is already running, ask it to
-/// come to the front instead of opening a second window that would get none
-/// of the hooks. Returns whether this launch should end here.
+/// open another window instead of starting a second Giverny that would get
+/// none of the hooks. Returns whether this launch should end here.
 ///
 /// A test instance with its own `XDG_RUNTIME_DIR` has its own socket, and is
 /// never the same Giverny as the one the user runs. One started with
@@ -848,12 +878,17 @@ fn defer_to_running() -> bool {
         tracing::info!("{var} is set: opening a window whatever else runs");
         return false;
     }
-    match hooks::ask_running_to_raise(Duration::from_secs(4)) {
+    match hooks::ask_running(hooks::Ask::Window, Duration::from_secs(4)) {
         Running::Nobody => false,
-        Running::Raised { pid } => {
+        Running::Raised { pid, window } => {
             let pid = pid.map(|p| format!(" (pid {p})")).unwrap_or_default();
-            tracing::info!("Giverny is already running{pid}; it was asked to the front");
-            eprintln!("giverny: already running{pid} — brought its window to the front");
+            let did = if window {
+                "opened another window"
+            } else {
+                "brought its window to the front"
+            };
+            tracing::info!("Giverny is already running{pid}; it {did}");
+            eprintln!("giverny: already running{pid}; {did}");
             true
         }
         Running::Silent(holder) => {
@@ -904,6 +939,12 @@ pub enum Action {
     StartRename(RenameTarget),
     CommitRename(RenameTarget, Option<String>),
     Respawn(TabId),
+    /// Start a parked tab's conversation again.
+    Resume(TabId),
+    /// Park a tab: close its terminal, keep its conversation and last screen.
+    Park(TabId),
+    /// Park every agent tab that is idle and not on screen.
+    ParkIdle,
     DeleteCategory(CategoryId),
     SetCategoryColor(CategoryId, usize),
     MoveTab(TabId, CategoryId),
@@ -950,6 +991,41 @@ pub enum Action {
     /// The "back" button, or Esc, on the worker page a tab shows: the tab's
     /// terminal again.
     ClosePage(TabId),
+    /// Open a terminal beside `from`, in its row.
+    Split {
+        from: TabId,
+        axis: giverny_core::panes::Axis,
+        before: bool,
+    },
+    /// Close every terminal of `id`'s row.
+    CloseRow(TabId),
+    /// Focus the terminal next to the focused one.
+    FocusPane(giverny_core::panes::Direction),
+    /// Move the focused terminal's nearest divider that way.
+    ResizePane(giverny_core::panes::Direction),
+    /// Show only this terminal of its split, full size, or all of them again.
+    ToggleZoom(TabId),
+    /// Take a terminal out of its split onto a row of its own.
+    Detach(TabId),
+    /// A new window on a new terminal.
+    NewWindow,
+    /// Show `tab`'s row in window `n` (1 is the first), or a new one.
+    MoveToWindow(TabId, Option<usize>),
+    /// Fold the rail away in this window, or bring it back.
+    ToggleRail,
+    /// Put `tab` into `onto`'s split, beside it: its whole row, or only it.
+    Join {
+        tab: TabId,
+        onto: TabId,
+        axis: giverny_core::panes::Axis,
+        before: bool,
+        whole_row: bool,
+    },
+    /// Trade the places of two terminals of a split.
+    SwapPanes(TabId, TabId),
+    /// Take a terminal out of its split onto a row of its own, at a place
+    /// in the rail.
+    DetachTo(TabId, CategoryId, usize),
 }
 
 /// One Ctrl+Tab walk. The order is snapshotted at the first press so that
@@ -1008,11 +1084,17 @@ struct TabShape {
     in_wsl: bool,
 }
 
+/// How far a split's terminals without the keyboard sit back: black at this
+/// alpha over them.
+const UNFOCUSED_SHADE: u8 = 56;
+
 pub struct TabRuntime {
     pub session: Option<TermSession>,
     pub view: TabView,
     /// Which prompt the bar over the terminal pins, kept between frames.
     pub prompt_bar: prompt_bar::Owner,
+    /// The prompts in view with a copy button, kept between frames.
+    pub prompt_copy: prompt_copy::Cache,
 }
 
 /// Rail width limits: narrow enough to be a strip, wide enough for long
@@ -1047,9 +1129,14 @@ const SNAPSHOT_ROWS: usize = 4000;
 const SNAPSHOT_MAX_AGE: Duration = Duration::from_secs(60);
 
 /// What was last written for a tab, so an unchanged screen costs no write.
+#[derive(Clone, Copy)]
 struct Snapshot {
     at: Instant,
+    /// Of the scrollback written.
     hash: u64,
+    /// Of the screen written, for an agent tab's parked preview.
+    screen: u64,
+    revision: u64,
 }
 
 fn hash_of(text: &str) -> u64 {
@@ -1103,7 +1190,7 @@ pub struct App {
     focus_terminal: bool,
     last_info_refresh: Instant,
     paths: Paths,
-    state_dirty: bool,
+    pub state_dirty: bool,
     last_save: Instant,
     pub claude: claude_watch::ClaudeWatch,
     pub codex: codex_watch::CodexWatch,
@@ -1120,6 +1207,11 @@ pub struct App {
     input_seen: HashMap<TabId, u64>,
     /// Tab currently being dragged in the rail.
     pub dragging: Option<TabId>,
+    /// The drag carries one terminal (a split's header, or its line under
+    /// an unfolded split row) rather than the whole row `dragging` is in.
+    pub dragging_one: bool,
+    /// Split rows unfolded in the rail to show their terminals.
+    pub unfolded: std::collections::HashSet<giverny_core::tabs::GroupId>,
     /// Category currently being dragged in the rail. Never both at once: a
     /// drag starts on one thing.
     pub dragging_category: Option<CategoryId>,
@@ -1146,6 +1238,25 @@ pub struct App {
     paste_image: paste_image::ImagePaste,
     /// Tab rows as painted this frame, so a drag can be aimed at one.
     pub row_rects: Vec<(egui::Rect, TabId)>,
+    /// Each terminal's body on screen last frame, for drops aimed at one.
+    pub pane_rects: Vec<(egui::Rect, TabId)>,
+    /// The same, as the layout's own areas, for moving focus by direction.
+    pub pane_areas: Vec<(TabId, giverny_core::panes::Area)>,
+    /// Windows besides the first ([`windows`]).
+    windows: Vec<windows::Extra>,
+    /// The extra window being drawn, whose focus is in `ws` right now; `None`
+    /// for the first.
+    current_window: Option<usize>,
+    next_window_key: u64,
+    /// The rail folded away in the window being drawn.
+    rail_hidden: bool,
+    /// The window an overlay (palette, settings, keys, rename) was opened
+    /// in, which is the only one that shows it.
+    overlay_owner: Option<usize>,
+    /// Whether Ctrl is still held for a keyboard walk, as seen by whichever
+    /// window has the keyboard this frame; `None` when none has, which is
+    /// also how output pacing learns no window is focused.
+    walk_held: Option<bool>,
     /// Repository root per directory, so the sweep over every tab is one
     /// filesystem walk per distinct directory rather than per tab.
     repo_cache: HashMap<PathBuf, Option<PathBuf>>,
@@ -1170,6 +1281,8 @@ pub struct App {
     /// The window was opened see-through and can show it, so
     /// `window.opacity` applies (see `translucency`).
     see_through: bool,
+    /// The input method has text in composition (see `ime`).
+    ime_composing: bool,
     /// How that window is maximised (#78).
     maximize: titlebar::Maximize,
     /// That window's cursors, sized to the display (#100).
@@ -1231,6 +1344,12 @@ pub struct App {
     capture: Option<capture::Capture>,
     /// Last scrollback written per live tab.
     snapshots: HashMap<TabId, Snapshot>,
+    /// Parked agent tabs: their previews, and parking's own bookkeeping.
+    park: park::Park,
+    /// Whether each live agent tab's agent was at rest at the last sweep,
+    /// and how many times it had come to rest: a change, at rest, is a turn
+    /// ending.
+    park_rest: HashMap<TabId, (bool, Option<u64>)>,
     /// Whether this process is on its way out on purpose, which is the
     /// difference between a clean shutdown and a crash in the state file.
     closing: bool,
@@ -1552,6 +1671,7 @@ impl App {
         shared.install_ui_fonts(&cc.egui_ctx);
         giverny_term::pace::set_cheap_frames(draws_on_gpu(cc));
         let see_through = see_through && translucency::confirm(cc);
+        blur::set(see_through && cfg.window.blur);
         shared.opacity = opacity_for(see_through, &cfg);
         let chrome = chrome::Chrome::from_theme(&theme_for(&cfg.theme.name));
         chrome.apply(&cc.egui_ctx, &theme_for(&cfg.theme.name), shared.opacity);
@@ -1586,6 +1706,10 @@ impl App {
         let layout = restored
             .as_ref()
             .map(|st| st.layout.clone())
+            .unwrap_or_default();
+        let saved_windows: Vec<state::WindowSave> = restored
+            .as_ref()
+            .map(|st| st.windows.clone())
             .unwrap_or_default();
         let mut ws = restored
             .map(|st| st.workspace)
@@ -1708,6 +1832,8 @@ impl App {
             session_picker: None,
             input_seen: HashMap::new(),
             dragging: None,
+            dragging_one: false,
+            unfolded: std::collections::HashSet::new(),
             dragging_category: None,
             switcher: None,
             cycling: false,
@@ -1717,6 +1843,18 @@ impl App {
             drag_hover: None,
             paste_image: paste_image::ImagePaste::new(),
             row_rects: Vec::new(),
+            pane_rects: Vec::new(),
+            pane_areas: Vec::new(),
+            windows: saved_windows
+                .iter()
+                .enumerate()
+                .map(|(i, w)| windows::Extra::restore(i as u64 + 1, w))
+                .collect(),
+            current_window: None,
+            next_window_key: saved_windows.len() as u64 + 1,
+            rail_hidden: layout.rail_hidden,
+            overlay_owner: None,
+            walk_held: None,
             attention: 0,
             #[cfg(unix)]
             coming_forward: None,
@@ -1724,6 +1862,7 @@ impl App {
             raise_by_remap: raises_by_remap(),
             frameless,
             see_through,
+            ime_composing: false,
             maximize,
             #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
             cursors: frameless
@@ -1756,6 +1895,8 @@ impl App {
             keys_overlay: None,
             capture: capture::Capture::from_env(),
             snapshots: HashMap::new(),
+            park: park::Park::default(),
+            park_rest: HashMap::new(),
             closing: false,
             terminating: Arc::new(AtomicBool::new(false)),
             layout,
@@ -1800,30 +1941,66 @@ impl App {
         id
     }
 
-    /// Write one tab's scrollback, skipping the write when the screen has not
-    /// changed since the last one — an idle tab would otherwise cost an fsync
-    /// a minute for a file already holding exactly those bytes.
+    /// Write one tab's scrollback, and for an agent tab the screen it shows
+    /// when parked, skipping the write when the screen has not changed since
+    /// the last one: an idle tab would otherwise cost an fsync a minute for a
+    /// file already holding exactly those bytes.
     fn snapshot_tab(&mut self, id: TabId) {
-        let dump = self
-            .rt
-            .get(&id)
-            .and_then(|rt| rt.session.as_ref())
-            .and_then(|session| session.snapshot_ansi(SNAPSHOT_ROWS));
+        let agent = self.agent_tab(id);
+        let Some(session) = self.rt.get(&id).and_then(|rt| rt.session.as_ref()) else {
+            return;
+        };
+        // Read before capturing; output racing the capture can only cause
+        // another capture, never an unsaved change being skipped.
+        let revision = session.snapshot_revision();
+        if let Some(saved) = self.snapshots.get_mut(&id)
+            && saved.revision == revision
+        {
+            saved.at = Instant::now();
+            return;
+        }
+        // The screen as drawn, alt screen and all: a fullscreen Claude or
+        // Codex is what a parked tab shows.
+        let screen = if agent { session.screen_ansi() } else { None };
         // `None` means the alt screen is up: vim or a full-screen Claude owns
         // the terminal, and what it draws is not what the tab should come back
         // as. Keep whatever was saved before it took over.
-        let Some(dump) = dump else { return };
-        let hash = hash_of(&dump);
-        let at = Instant::now();
-        if self.snapshots.get(&id).is_some_and(|s| s.hash == hash) {
-            self.snapshots.insert(id, Snapshot { at, hash });
-            return;
-        }
-        match state::save_snapshot(&self.paths, id, &dump) {
-            Ok(()) => {
-                self.snapshots.insert(id, Snapshot { at, hash });
+        let dump = session.snapshot_ansi(SNAPSHOT_ROWS);
+        let prev = self.snapshots.get(&id).copied();
+        let mut next = Snapshot {
+            at: Instant::now(),
+            hash: prev.map_or(0, |p| p.hash),
+            screen: prev.map_or(0, |p| p.screen),
+            revision,
+        };
+        let mut saved = true;
+        if let Some(screen) = screen {
+            let hash = hash_of(&screen);
+            if next.screen != hash {
+                match state::save_screen(&self.paths, id, &screen) {
+                    Ok(()) => next.screen = hash,
+                    Err(err) => {
+                        tracing::error!("screen save failed for {id:?}: {err:#}");
+                        saved = false;
+                    }
+                }
             }
-            Err(err) => tracing::error!("snapshot save failed for {id:?}: {err:#}"),
+        }
+        if let Some(dump) = dump {
+            let hash = hash_of(&dump);
+            if next.hash != hash {
+                match state::save_snapshot(&self.paths, id, &dump) {
+                    Ok(()) => next.hash = hash,
+                    Err(err) => {
+                        tracing::error!("snapshot save failed for {id:?}: {err:#}");
+                        saved = false;
+                    }
+                }
+            }
+        }
+        // A failed write is tried again on the next sweep, changed or not.
+        if saved {
+            self.snapshots.insert(id, next);
         }
     }
 
@@ -1869,6 +2046,7 @@ impl App {
             workspace: self.ws.clone(),
             font_size: self.shared.font_size,
             layout: self.layout.clone(),
+            windows: self.windows.iter().map(windows::Extra::save).collect(),
         };
         if let Err(err) = state::save(&self.paths, &st) {
             tracing::error!("state save failed: {err:#}");
@@ -1888,6 +2066,100 @@ impl App {
                 let id = self.new_tab(category);
                 self.ws.tab_mut(id).unwrap().cwd = Some(cwd);
                 self.spawn_session(ctx, id, None);
+                self.reveal_terminal();
+            }
+            Action::Split { from, axis, before } => {
+                self.end_switch();
+                let parent = self.ws.tab(from).cloned();
+                if let Some(id) = self.ws.split(from, axis, before) {
+                    history::remove(&self.paths, id);
+                    // The new terminal starts where the one it splits is,
+                    // in its distribution; the category gives it the account.
+                    let cwd = parent
+                        .as_ref()
+                        .and_then(|t| t.cwd.clone())
+                        .or_else(dirs::home_dir)
+                        .unwrap_or_else(|| PathBuf::from("/"));
+                    if let Some(t) = self.ws.tab_mut(id) {
+                        t.cwd = Some(cwd);
+                        t.wsl_distro = parent.and_then(|p| p.wsl_distro);
+                    }
+                    self.spawn_session(ctx, id, None);
+                    self.reveal_terminal();
+                }
+            }
+            Action::CloseRow(id) => {
+                for tab in self.ws.row_tabs(id) {
+                    self.apply(ctx, Action::CloseTab(tab));
+                }
+            }
+            Action::FocusPane(dir) => {
+                if let Some(next) = panes::neighbour(self, dir) {
+                    self.apply(ctx, Action::Select(next));
+                }
+            }
+            Action::ResizePane(dir) => {
+                if let Some(active) = self.ws.active
+                    && let Some(g) = self.ws.group_of_mut(active)
+                {
+                    g.tree.nudge(active, dir, 0.05);
+                }
+            }
+            Action::ToggleZoom(id) => {
+                if self.ws.active != Some(id) {
+                    self.apply(ctx, Action::Select(id));
+                }
+                if let Some(g) = self.ws.group_of_mut(id) {
+                    g.zoomed = !g.zoomed;
+                }
+                self.focus_terminal = true;
+            }
+            Action::NewWindow => self.open_window(ctx, None),
+            Action::MoveToWindow(tab, Some(n)) => self.move_to_window(ctx, tab, n),
+            Action::MoveToWindow(tab, None) => self.open_window(ctx, Some(tab)),
+            Action::ToggleRail => {
+                self.rail_hidden = !self.rail_hidden;
+                if self.current_window.is_none() {
+                    self.layout.rail_hidden = self.rail_hidden;
+                }
+            }
+            Action::Detach(id) => {
+                self.ws.detach(id);
+                self.focus_terminal = true;
+            }
+            Action::Join {
+                tab,
+                onto,
+                axis,
+                before,
+                whole_row,
+            } => {
+                self.end_switch();
+                // A row dragged in brings all of its terminals, the one it
+                // was dragged by first.
+                let mut moving = vec![tab];
+                if whole_row {
+                    moving.extend(self.ws.row_tabs(tab).into_iter().filter(|&t| t != tab));
+                }
+                let mut anchor = onto;
+                for t in moving {
+                    self.ws.join(t, anchor, axis, before);
+                    anchor = t;
+                }
+                self.ws.set_active(tab);
+                self.mark_seen(tab);
+                self.reveal_terminal();
+            }
+            Action::SwapPanes(a, b) => {
+                self.ws.swap_in_group(a, b);
+                self.ws.set_active(a);
+                self.focus_terminal = true;
+            }
+            Action::DetachTo(tab, category, index) => {
+                self.end_switch();
+                self.ws.detach_to(tab, category, index);
+                self.ws.set_active(tab);
+                self.mark_seen(tab);
                 self.reveal_terminal();
             }
             Action::NewCategory => {
@@ -1930,6 +2202,7 @@ impl App {
                 }
                 state::remove_snapshot(&self.paths, id);
                 self.snapshots.remove(&id);
+                self.park.forget(id);
                 self.focus_terminal = true;
             }
             Action::Select(id) => {
@@ -1973,6 +2246,7 @@ impl App {
                 }
             }
             Action::StartRename(target) => {
+                self.overlay_owner = self.current_window;
                 let current = match &target {
                     RenameTarget::Tab(id) => self
                         .ws
@@ -2012,6 +2286,28 @@ impl App {
                 self.spawn_session(ctx, id, None);
                 self.queue_resume(id, ctx);
                 self.focus_terminal = true;
+            }
+            Action::Resume(id) => {
+                self.resume_parked(ctx, id, true);
+                self.focus_terminal = true;
+            }
+            Action::Park(id) => {
+                if let Err(why) = self.park_tab(ctx, id) {
+                    tracing::info!("tab {id:?}: not parked: {}", why.why());
+                }
+            }
+            Action::ParkIdle => {
+                let ids: Vec<TabId> = self
+                    .rt
+                    .keys()
+                    .copied()
+                    .filter(|&id| !self.on_screen(id))
+                    .collect();
+                let parked = ids
+                    .into_iter()
+                    .filter(|&id| self.park_tab(ctx, id).is_ok())
+                    .count();
+                tracing::info!("parked {parked} idle tab(s)");
             }
             Action::InstallHooks => match self.claude.install_hooks() {
                 Ok(n) => tracing::info!("hooks installed into {n} profile(s)"),
@@ -2072,6 +2368,7 @@ impl App {
             },
             Action::RefreshUsage => self.claude.refresh_stale_usage(0, true),
             Action::ToggleSettings => {
+                self.overlay_owner = self.current_window;
                 self.settings = match self.settings.take() {
                     Some(_) => None,
                     // Back on the section last looked at, not the first.
@@ -2087,6 +2384,7 @@ impl App {
                 self.focus_terminal = self.settings.is_none();
             }
             Action::ToggleKeys => {
+                self.overlay_owner = self.current_window;
                 self.keys_overlay = match self.keys_overlay.take() {
                     Some(_) => None,
                     None => Some(keymap::KeysOverlay::default()),
@@ -2164,6 +2462,7 @@ impl App {
                 }
             }
             Action::TogglePalette => {
+                self.overlay_owner = self.current_window;
                 self.palette = if self.palette.is_some() {
                     None
                 } else {
@@ -2171,6 +2470,7 @@ impl App {
                 };
             }
             Action::OpenSessions(id) => {
+                self.overlay_owner = self.current_window;
                 let cwd = self
                     .rt
                     .get(&id)
@@ -2414,15 +2714,19 @@ impl App {
             preseed.as_deref(),
         ) {
             Ok(session) => {
+                // Revisions start over for a replacement shell in this tab.
+                self.snapshots.remove(&id);
                 self.ws.tab_mut(id).unwrap().exited = false;
                 let entry = self.rt.entry(id).or_insert_with(|| TabRuntime {
                     session: None,
                     view: TabView::default(),
                     prompt_bar: prompt_bar::Owner::default(),
+                    prompt_copy: prompt_copy::Cache::default(),
                 });
                 entry.session = Some(session);
                 // A new session counts its changes from nothing again.
                 entry.prompt_bar = prompt_bar::Owner::default();
+                entry.prompt_copy = prompt_copy::Cache::default();
                 // Startup rc files may `cd` away from the spawn dir; verify
                 // and correct once the shell has settled. Not across the WSL
                 // boundary: what Windows can see of `wsl.exe` is its own
@@ -2656,7 +2960,7 @@ impl App {
     }
 
     /// Come to the front for a second launch of Giverny, which asked over the
-    /// relay socket ([`giverny_claude::hooks::ask_running_to_raise`]) and
+    /// relay socket ([`giverny_claude::hooks::ask_running`]) and
     /// exits once this answers.
     ///
     /// The answer is written here, on the UI thread, so that an answer means a
@@ -2669,7 +2973,7 @@ impl App {
     /// mark the window instead.
     #[cfg(unix)]
     fn come_forward(&mut self, ctx: &egui::Context) {
-        for mut asker in self.claude.raise_requests() {
+        for (mut asker, ask) in self.claude.raise_requests() {
             use std::io::Write;
             // Closing, as on a restart into a new version: the launch asking
             // is the one taking over, and an answer would send it away just
@@ -2682,10 +2986,15 @@ impl App {
             // opened its own window: this one jumping in front of that, late,
             // helps nobody.
             if asker
-                .write_all(giverny_claude::hooks::raise_reply().as_bytes())
+                .write_all(giverny_claude::hooks::raise_reply(ask).as_bytes())
                 .is_err()
             {
                 tracing::info!("a launch asked this window forward, and gave up waiting");
+                continue;
+            }
+            if ask == giverny_claude::hooks::Ask::Window {
+                tracing::info!("another launch of Giverny asked for a new window");
+                self.open_window(ctx, None);
                 continue;
             }
             tracing::info!("another launch of Giverny asked this window to come forward");
@@ -3078,6 +3387,13 @@ impl App {
         {
             tracing::info!("window.opacity: restart Giverny to make the window see-through");
         }
+        if blur::set(self.see_through && cfg.window.blur) {
+            ctx.request_repaint();
+        } else if cfg.window.blur && !self.cfg.window.blur && !self.see_through {
+            tracing::info!(
+                "window.blur: shows only through a see-through window (window.opacity below 1.0)"
+            );
+        }
         if self.cfg.codex != cfg.codex {
             self.codex.configure(&cfg.codex);
         }
@@ -3096,7 +3412,7 @@ impl App {
             i.raw
                 .dropped_files
                 .iter()
-                .filter_map(|f| f.path.clone())
+                .map(|f| f.path().to_path_buf())
                 .collect()
         });
         self.deliver_drop(ctx, paths, None);
@@ -3112,7 +3428,10 @@ impl App {
         }
         let paths: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
         let text = giverny_term::input::dropped_paths_text(&paths);
-        let Some(id) = at.and_then(|p| self.tab_at(p)).or(self.ws.active) else {
+        let Some(id) = at
+            .and_then(|p| self.tab_at(p).or_else(|| self.pane_at(p)))
+            .or(self.ws.active)
+        else {
             return;
         };
         // Dropping on an inactive tab means you want that tab: switch to it,
@@ -3149,6 +3468,114 @@ impl App {
             .iter()
             .find(|(rect, _)| rect.contains(pos))
             .map(|&(_, id)| id)
+    }
+
+    /// The terminal on screen under `pos`, in a split or alone.
+    pub fn pane_at(&self, pos: egui::Pos2) -> Option<TabId> {
+        self.pane_rects
+            .iter()
+            .find(|(rect, _)| rect.contains(pos))
+            .map(|&(_, id)| id)
+    }
+
+    /// Something dragged over a terminal: a rail row, an unfolded split's
+    /// terminal, or a split's own header. Show where it would go, and on
+    /// release put it there: beside the terminal on the edge it is nearest,
+    /// or, for a terminal of the same split dropped in the middle, in its
+    /// place, the two trading.
+    fn rail_drop_on_panes(
+        &mut self,
+        ui: &egui::Ui,
+        panes: &[panes::Pane],
+        actions: &mut Vec<Action>,
+    ) {
+        let Some(dragged) = self.dragging else { return };
+        let Some(pointer) = ui.input(|i| i.pointer.latest_pos()) else {
+            return;
+        };
+        let Some(pane) = panes.iter().find(|p| {
+            p.header
+                .map_or(p.body, |h| h.union(p.body))
+                .contains(pointer)
+        }) else {
+            return;
+        };
+        if pane.tab == dragged {
+            return;
+        }
+        let same_row = self.ws.same_row(dragged, pane.tab);
+        // A whole row dropped on its own split goes nowhere.
+        if same_row && !self.dragging_one {
+            return;
+        }
+        let zone = panes::drop_zone(pane.body, pointer, same_row);
+        let released = ui.input(|i| i.pointer.any_released());
+        match zone {
+            panes::Zone::Center(r) => {
+                panes::paint_drop(ui, r, self.chrome.accent);
+                if released {
+                    actions.push(Action::SwapPanes(dragged, pane.tab));
+                }
+            }
+            panes::Zone::Edge { axis, before, half } => {
+                panes::paint_drop(ui, half, self.chrome.accent);
+                if released {
+                    actions.push(Action::Join {
+                        tab: dragged,
+                        onto: pane.tab,
+                        axis,
+                        before,
+                        whole_row: !self.dragging_one,
+                    });
+                }
+            }
+        }
+        if released {
+            self.dragging = None;
+            self.dragging_one = false;
+        }
+    }
+
+    /// What is being dragged, by name, beside the pointer: a drag that
+    /// leaves its row behind should still say what it carries.
+    fn paint_drag_chip(&self, ctx: &egui::Context) {
+        let Some(dragged) = self.dragging else { return };
+        let Some(p) = ctx.input(|i| i.pointer.latest_pos()) else {
+            return;
+        };
+        let name = if self.dragging_one {
+            self.ws
+                .tab(dragged)
+                .map(|t| t.display_title(&self.cfg.titles))
+        } else {
+            let names: Vec<String> = self
+                .ws
+                .row_tabs(dragged)
+                .iter()
+                .filter_map(|&t| self.ws.tab(t))
+                .map(|t| t.display_title(&self.cfg.titles))
+                .collect();
+            Some(names.join(" · "))
+        };
+        let Some(name) = name else { return };
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Tooltip,
+            egui::Id::unique("drag-chip"),
+        ));
+        let text = rail::fit(&name, 32);
+        let galley = painter.layout_no_wrap(text, egui::FontId::monospace(11.5), self.chrome.fg);
+        let rect = egui::Rect::from_min_size(
+            p + egui::vec2(14.0, 10.0),
+            galley.size() + egui::vec2(14.0, 8.0),
+        );
+        painter.rect_filled(rect, 4.0, self.chrome.panel);
+        painter.rect_stroke(
+            rect,
+            4.0,
+            egui::Stroke::new(1.0, self.chrome.accent),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(rect.min + egui::vec2(7.0, 4.0), galley, self.chrome.fg);
     }
 
     /// Wayland: drain the drag thread. Positions arrive in surface-local
@@ -3252,7 +3679,8 @@ impl App {
             let Some(command) = codex_watch::resume_command(&target, &sid, &cwd, shell) else {
                 continue;
             };
-            let automatic = self.cfg.codex.restore == config::RestoreClaude::Auto;
+            let confirmed = self.park.confirmed.remove(&id);
+            let automatic = self.cfg.codex.restore == config::RestoreClaude::Auto || confirmed;
             if automatic {
                 tracing::info!("tab {id:?}: resuming codex session {sid}");
                 self.pending_inject.push((
@@ -3306,7 +3734,7 @@ impl App {
         if !maximized && size.x > 0.0 && size.y > 0.0 {
             self.layout.window = Some([size.x, size.y]);
         }
-        if let Some(rail) = egui::PanelState::load(ctx, egui::Id::new("rail")) {
+        if let Some(rail) = egui::PanelState::load(ctx, egui::Id::unique("rail")) {
             self.layout.rail_width = Some(rail.size().x);
         }
         // Ctrl+± is egui's own zoom; read it back rather than intercepting
@@ -3364,15 +3792,15 @@ impl App {
 
     /// Remember what each tab is running, so a restart can bring it back.
     fn track_foreground(&mut self) {
-        let seen: Vec<(TabId, Option<String>)> = self
+        let shells: Vec<(TabId, u32)> = self
             .rt
             .iter()
-            .filter_map(|(&id, rt)| {
-                let pid = rt.session.as_ref()?.child_pid?;
-                Some((id, giverny_core::procs::foreground_command(pid)))
-            })
+            .filter_map(|(&id, rt)| Some((id, rt.session.as_ref()?.child_pid?)))
             .collect();
-        for (id, cmd) in seen {
+        let pids: Vec<u32> = shells.iter().map(|&(_, pid)| pid).collect();
+        let mut commands = giverny_core::procs::foreground_commands(&pids);
+        for (id, pid) in shells {
+            let cmd = commands.remove(&pid);
             if self.cfg.codex.enabled && self.ws.tab(id).is_some_and(|t| t.wsl_distro.is_none()) {
                 let running = cmd.as_deref().is_some_and(giverny_codex::is_codex_command);
                 if running {
@@ -3422,7 +3850,7 @@ impl App {
         if self.finish_input.insert(id, seq).unwrap_or(0) == seq {
             return;
         }
-        if self.ws.active != Some(id) {
+        if !self.ws.visible().contains(&id) {
             self.unseen_done.insert(id);
         }
     }
@@ -3431,14 +3859,21 @@ impl App {
     /// the unseen-finish badge alike. A look at a tab that wore the tick
     /// flashes its management panel's rows that landed since the last one.
     fn mark_seen(&mut self, id: TabId) {
-        let ticked = self.unseen_done.contains(&id)
-            || self.claude.state_of(id) == claude_watch::ClaudeState::DoneUnseen;
-        if ticked {
-            self.agent_views.flash_new_done(id);
+        // Selecting a split row puts all of its terminals in front of you.
+        let ids = match self.ws.active {
+            Some(active) if self.ws.same_row(active, id) => self.ws.visible(),
+            _ => vec![id],
+        };
+        for id in ids {
+            let ticked = self.unseen_done.contains(&id)
+                || self.claude.state_of(id) == claude_watch::ClaudeState::DoneUnseen;
+            if ticked {
+                self.agent_views.flash_new_done(id);
+            }
+            self.claude.mark_viewed(id);
+            self.codex.attended(id);
+            self.unseen_done.remove(&id);
         }
-        self.claude.mark_viewed(id);
-        self.codex.attended(id);
-        self.unseen_done.remove(&id);
     }
 
     /// Note each Claude turn that ended unseen, so its tick outlives the
@@ -3478,6 +3913,7 @@ impl App {
         }
         self.last_info_refresh = Instant::now();
         self.snapshot_stalest_tab();
+        self.sweep_parking(ctx);
         if let Some(rx) = &self.update_rx {
             while let Ok(found) = rx.try_recv() {
                 // A dismissed banner stays dismissed until a *newer* version
@@ -3576,27 +4012,218 @@ impl App {
         ));
     }
 
-    /// Queue the auto-resume command for a freshly restored tab.
-    fn queue_resume(&mut self, id: TabId, ctx: &egui::Context) {
+    /// Queue the auto-resume command for a freshly restored tab. False when
+    /// there is nothing to resume: no conversation recorded, or none left on
+    /// disk to come back to.
+    fn queue_resume(&mut self, id: TabId, ctx: &egui::Context) -> bool {
         if let Some(session) = self.ws.tab(id).and_then(|t| t.agent_session.clone())
             && session.provider == giverny_core::agent::AgentKind::Codex
         {
             if self.cfg.codex.enabled && self.cfg.codex.restore != config::RestoreClaude::Off {
                 tracing::debug!("tab {id:?}: inspecting saved Codex conversation for restore");
                 self.codex.inspect_restore(id, &session, ctx);
+                return true;
             }
-            return;
+            return false;
         }
         let Some(sid) = self.session_to_resume(id) else {
-            return;
+            return false;
         };
-        if let Some(cmd) = self.resume_command(&sid, id) {
-            tracing::info!("tab {id:?}: resuming claude session {sid}");
-            self.pending_inject.push((
-                Instant::now() + Duration::from_millis(1300),
-                id,
-                Inject::Raw(cmd),
-            ));
+        let Some(cmd) = self.resume_command(&sid, id) else {
+            return false;
+        };
+        tracing::info!("tab {id:?}: resuming claude session {sid}");
+        self.pending_inject.push((
+            Instant::now() + Duration::from_millis(1300),
+            id,
+            Inject::Raw(cmd),
+        ));
+        true
+    }
+
+    /// Whether `id` holds an agent conversation: one Claude or Codex was
+    /// seen running in it, which is what its parked preview is saved for.
+    fn agent_tab(&self, id: TabId) -> bool {
+        self.ws
+            .tab(id)
+            .is_some_and(|t| t.claude_session.is_some() || t.agent_session.is_some())
+    }
+
+    /// The agent a tab with nothing running would resume, by name: what
+    /// makes it a parked tab, shown as its last screen rather than started
+    /// as a shell. `None` for a plain shell tab, a live one, one whose shell
+    /// exited, and every tab when resuming is off.
+    fn parked_agent(&self, id: TabId) -> Option<&'static str> {
+        if self.rt.contains_key(&id) || self.cfg.behavior.resume == config::Resume::Off {
+            return None;
+        }
+        let tab = self.ws.tab(id)?;
+        if tab.exited {
+            return None;
+        }
+        if let Some(session) = &tab.agent_session
+            && session.provider == giverny_core::agent::AgentKind::Codex
+        {
+            return (self.cfg.codex.enabled
+                && self.cfg.codex.restore != config::RestoreClaude::Off)
+                .then_some("Codex");
+        }
+        let claude = tab.claude_session.is_some()
+            || tab
+                .foreground
+                .as_deref()
+                .and_then(giverny_core::procs::resume_session_of)
+                .is_some();
+        claude.then_some("Claude")
+    }
+
+    /// Whether `id` can be parked now, or why not.
+    pub fn park_check(&self, id: TabId) -> Result<(), park::Blocked> {
+        if !self.agent_tab(id) {
+            return Err(park::Blocked::NoAgent);
+        }
+        let live = self.rt.get(&id).is_some_and(|rt| rt.session.is_some())
+            && self.ws.tab(id).is_some_and(|t| !t.exited);
+        if !live {
+            return Err(park::Blocked::NotLive);
+        }
+        let background = self
+            .claude
+            .tabs
+            .get(&id)
+            .is_some_and(|c| c.working_in_background());
+        park::parkable(self.agent_state(id), background)
+    }
+
+    /// Whether `id` is drawn in any window.
+    fn on_screen(&self, id: TabId) -> bool {
+        self.ws.visible().contains(&id) || self.shown_elsewhere(id).is_some()
+    }
+
+    /// Park `id`: save its screen and scrollback as they are, then close its
+    /// terminal, agent and shell with it. The conversation stays on disk and
+    /// the tab's record of it stays put, for [`Self::resume_parked`].
+    fn park_tab(&mut self, ctx: &egui::Context, id: TabId) -> Result<(), park::Blocked> {
+        self.park_check(id)?;
+        // A last look, whatever the sweep saved before.
+        self.snapshots.remove(&id);
+        self.snapshot_tab(id);
+        let Some(rt) = self.rt.remove(&id) else {
+            return Err(park::Blocked::NotLive);
+        };
+        self.park.parked(id, Instant::now());
+        // Its session is down now, whenever the hook saying so comes: the
+        // management panel waits for the resumed one.
+        self.claude.agents.session_ended(id);
+        if self.page.as_ref().is_some_and(|p| p.tab == id) {
+            self.page = None;
+        }
+        match state::load_screen(&self.paths, id) {
+            Some(text) => self.park.set_view(id, &text),
+            None => self.park.forget_view(id),
+        }
+        prompt_bar::hide(ctx, id);
+        self.osc_running.remove(&id);
+        self.fg_running.remove(&id);
+        self.finish_input.remove(&id);
+        self.snapshots.remove(&id);
+        self.pending_inject.retain(|(_, tab, _)| *tab != id);
+        if let Some(session) = rt.session {
+            // As a close does: off the UI thread. The shell and the agent in
+            // it get the hangup a quit sends them, and write what they write
+            // on it, conversation included.
+            std::thread::spawn(move || {
+                session.shutdown_within(Duration::from_secs(10));
+            });
+        }
+        tracing::info!("tab {id:?}: parked");
+        self.state_dirty = true;
+        Ok(())
+    }
+
+    /// Start a parked tab again: its shell, with its scrollback, and the
+    /// agent resuming its conversation in it. The preview stays over the
+    /// terminal until the agent has drawn.
+    fn resume_parked(&mut self, ctx: &egui::Context, id: TabId, clicked: bool) {
+        if self.rt.contains_key(&id) {
+            return;
+        }
+        let preseed = state::load_snapshot(&self.paths, id)
+            .map(|dump| format!("{dump}\x1b[0m\x1b[2m── restored ──\x1b[0m\r\n\r\n"));
+        self.park.start_resuming(id, Instant::now());
+        // A click is the go-ahead `codex.restore = "prompt"` would ask for.
+        let codex = self
+            .ws
+            .tab(id)
+            .and_then(|t| t.agent_session.as_ref())
+            .is_some_and(|s| s.provider == giverny_core::agent::AgentKind::Codex);
+        if clicked && codex {
+            self.park.confirmed.insert(id);
+        }
+        self.spawn_session(ctx, id, preseed);
+        if self.queue_resume(id, ctx) {
+            tracing::info!("tab {id:?}: resuming from parked");
+        } else {
+            // Nothing will draw over the shell: show it now.
+            self.park.stop_resuming(id);
+            self.park.confirmed.remove(&id);
+        }
+    }
+
+    /// Once a sweep: watch live agent tabs for idleness, and with
+    /// `behavior.park_after_minutes` set, park one that has been idle that
+    /// long out of sight. One a sweep, so a window back after a night does
+    /// not close twenty terminals in one frame.
+    fn sweep_parking(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let live: Vec<TabId> = self.rt.keys().copied().collect();
+        for &id in &live {
+            if !self.agent_tab(id) {
+                continue;
+            }
+            let Some(session) = self.rt.get(&id).and_then(|rt| rt.session.as_ref()) else {
+                continue;
+            };
+            let input = session.input_seq();
+            self.park.observe(id, input, now);
+            let at_rest = matches!(
+                self.agent_state(id),
+                giverny_core::agent::AgentState::Idle | giverny_core::agent::AgentState::DoneUnseen
+            );
+            // The agent coming to rest since the last sweep is a turn that
+            // ended, however short it was.
+            let rests = self
+                .claude
+                .tabs
+                .get(&id)
+                .map(|c| c.rests())
+                .or_else(|| self.codex.tabs.get(&id).map(|c| c.rests()));
+            let was = self.park_rest.insert(id, (at_rest, rests));
+            if at_rest && was != Some((at_rest, rests)) {
+                self.park.turn_ended(id, input, now);
+            }
+        }
+        let rt = &self.rt;
+        let ws = &self.ws;
+        self.park.retain(|t| ws.tab(t).is_some());
+        self.park_rest.retain(|t, _| rt.contains_key(t));
+        let minutes = self.cfg.behavior.park_after_minutes;
+        if minutes == 0 {
+            return;
+        }
+        let after = Duration::from_secs(u64::from(minutes) * 60);
+        let due = live.into_iter().find(|&id| {
+            !self.on_screen(id)
+                && self.park.idle_for(id, after, now)
+                && self.park_check(id).is_ok()
+                && self
+                    .ws
+                    .tab(id)
+                    .is_none_or(|t| park::survives_resume(t.foreground.as_deref()))
+        });
+        if let Some(id) = due {
+            tracing::info!("tab {id:?}: idle {minutes} min out of sight, parking");
+            let _ = self.park_tab(ctx, id);
         }
     }
 
@@ -3950,7 +4577,8 @@ impl App {
         self.ws
             .tabs
             .iter()
-            .find(|t| t.claude_session.as_deref() == Some(sid))
+            // Not a parked one: it keeps the id with nothing running.
+            .find(|t| self.rt.contains_key(&t.id) && t.claude_session.as_deref() == Some(sid))
             .map(|t| t.id)
     }
 
@@ -4029,6 +4657,746 @@ impl App {
         }
     }
 
+    /// One terminal and what sits on it: the exited bar, its lazy start, the
+    /// grid, the prompt bar. `focused` is the one the keyboard goes to; the
+    /// others in a split are drawn the same but take no keys. Returns the
+    /// grid's rect.
+    fn show_terminal(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        tab: TabId,
+        focused: bool,
+        actions: &mut Vec<Action>,
+    ) -> Option<egui::Rect> {
+        let mut grid_rect = None;
+        let exited = self.ws.tab(tab).is_some_and(|t| t.exited);
+        if exited {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("process exited")
+                        .color(Color32::from_rgb(0xd9, 0xb5, 0x5f)),
+                );
+                if ui.small_button("respawn").clicked() {
+                    actions.push(Action::Respawn(tab));
+                }
+            });
+        }
+
+        let walking = self.walking();
+        let overlay = self.overlay_owner == self.current_window
+            && (self.palette.is_some()
+                || self.session_picker.is_some()
+                || self.keys_overlay.is_some()
+                || self.rename.is_some());
+
+        // A parked agent tab (every one, after a restart): the last screen
+        // its conversation drew and a button to resume it. With
+        // `behavior.resume = "focus"` it resumes as soon as it is shown, as
+        // every restored tab did before parking; not while a keyboard walk
+        // is held over it, as below.
+        if let Some(agent) = self.parked_agent(tab) {
+            if self.cfg.behavior.resume == config::Resume::Focus && !walking {
+                self.resume_parked(ctx, tab, false);
+            } else {
+                let paths = &self.paths;
+                let view = self.park.view(tab, || state::load_screen(paths, tab));
+                let bar = park::Bar::Parked {
+                    agent,
+                    focus_button: focused && !overlay && !walking,
+                };
+                // It paints its own see-through background, like a live
+                // terminal, so the backdrop has to leave its area alone.
+                let area = ui.available_rect_before_wrap();
+                if park::show(ui, &mut self.shared, &self.chrome, view, bar) {
+                    actions.push(Action::Resume(tab));
+                }
+                return Some(area);
+            }
+        }
+
+        // Lazy restore: a tab from a previous run spawns its shell on
+        // first focus, pre-seeded with its saved scrollback. Not while a
+        // keyboard walk is held over it: the walk may only be passing
+        // through, and the tab it stops on starts when Ctrl comes up.
+        if walk::starts_now(
+            self.rt.contains_key(&tab),
+            self.ws.tab(tab).is_some_and(|t| t.exited),
+            walking,
+        ) {
+            let preseed = state::load_snapshot(&self.paths, tab)
+                .map(|dump| format!("{dump}\x1b[0m\x1b[2m── restored ──\x1b[0m\r\n\r\n"));
+            self.spawn_session(ctx, tab, preseed);
+            // A full-screen app worth starting again; with resuming off, a
+            // conversation it had is not resumed.
+            if self.cfg.behavior.resume != config::Resume::Off {
+                self.queue_resume(tab, ctx);
+            }
+            self.queue_app_restore(tab);
+        }
+
+        // The management panel takes the bottom of the terminal's area, once
+        // the tab's session is up: each terminal of a split has its own, for
+        // the agents of its own session. A worker page up in the tab is the
+        // row it shows, lit in the pane and named in its header.
+        let page_row = self
+            .page
+            .as_ref()
+            .filter(|p| p.tab == tab)
+            .and_then(|p| p.row.clone());
+        let mut shown_line = None;
+        if self.cfg.claude.management_panel {
+            let (click, line) = management_panel::show(
+                &mut self.agent_views,
+                tab,
+                self.claude.agents.shown(tab),
+                page_row.as_ref(),
+                management_panel::limit_for(
+                    &self.claude,
+                    tab,
+                    self.limited.get(&tab).map(|w| w.reopens),
+                    jiff::Timestamp::now(),
+                ),
+                &self.cfg.management_panel,
+                &self.chrome,
+                &mut self.shared,
+                ui,
+            );
+            if let Some(click) = click {
+                actions.push(Action::AgentRowClicked(tab, Box::new(click)));
+            }
+            shown_line = line;
+        }
+
+        // With the management panel on, it stands in for Claude Code's
+        // own agent list: the list is kept out of the picture, in the
+        // tab's own Claude Code alone (the one in front of its shell; a
+        // claude in a multiplexer or a nested shell keeps its list).
+        let hide_list = self.cfg.claude.management_panel
+            && list_hide::own_claude(self.ws.tab(tab).and_then(|t| t.foreground.as_deref()));
+        // A page in the focused terminal's place has the keyboard: the other
+        // terminals of the split let go of it.
+        let page_has_keys = self
+            .page
+            .as_ref()
+            .is_some_and(|p| Some(p.tab) == self.ws.active);
+        if let Some(rt) = self.rt.get_mut(&tab) {
+            if let Some(page) = self.page.as_mut().filter(|p| p.tab == tab) {
+                // The tab shows a worker page in its terminal's place:
+                // the same grid, under a header, and nothing reaches the
+                // terminal under it.
+                let drawn = page.show(ui, &mut self.shared, BACK_LABELS, self.chrome.accent);
+                grid_rect = Some(drawn.rect);
+                if drawn.back {
+                    actions.push(Action::ClosePage(tab));
+                }
+                if page.header_closed {
+                    page.header_h = 0.0;
+                } else {
+                    let head = match &shown_line {
+                        Some(line) => view_header::Head::of(line),
+                        None => view_header::Head::titled(&page.name),
+                    };
+                    let band = view_header::show(ui, drawn.rect, &head, &self.chrome, tab);
+                    // The rows under it are the banner's: a header that
+                    // grew moves the entries down, next frame.
+                    if (band.height - page.header_h).abs() > 0.5 {
+                        page.header_h = band.height;
+                        ctx.request_repaint();
+                    }
+                    if band.closed {
+                        page.header_closed = true;
+                    }
+                }
+                // In a split it takes the keyboard on a click, and sits a
+                // shade back until then, as a terminal does.
+                if !focused {
+                    if drawn.pressed {
+                        actions.push(Action::Select(tab));
+                    }
+                    ui.painter().rect_filled(
+                        drawn.rect,
+                        0.0,
+                        Color32::from_black_alpha(UNFOCUSED_SHADE),
+                    );
+                }
+                prompt_bar::hide(ctx, tab);
+            } else if let Some(session) = &mut rt.session {
+                // The wheel over the closed prompt bar, and over the
+                // prompts' copy buttons, scrolls the terminal under them.
+                rt.view.wheel_through(
+                    std::iter::once(prompt_bar::layer(tab))
+                        .chain(prompt_copy::layers(tab, rt.prompt_copy.last())),
+                );
+                rt.view.owns_keys = focused;
+                rt.view.hide_for = hide_list.then_some(list_hide::hidden_rows as fn(&str) -> _);
+                rt.view.tail_for = hide_list.then_some(list_hide::tail_rows as fn(&str) -> _);
+                // Coming back from parked: the preview stays over the
+                // terminal until the agent has drawn its own screen, and the
+                // terminal under it is not painted, or its see-through
+                // background and the preview's would stack.
+                let covering =
+                    self.park
+                        .covering(tab, session.alt_screen(), exited, Instant::now());
+                rt.view.painted = !covering;
+                let response = rt.view.show(ui, &mut self.shared, session);
+                if covering {
+                    let paths = &self.paths;
+                    let view = self.park.view(tab, || state::load_screen(paths, tab));
+                    park::cover(ui, response.rect, &mut self.shared, &self.chrome, view);
+                    if let Some(wait) = self.park.next_cover_change(Instant::now()) {
+                        ctx.request_repaint_after(wait);
+                    }
+                }
+                // A click into another terminal of the split moves the
+                // keyboard there. Until then it sits a shade back, so the
+                // one you type into is the brightest on screen.
+                if !focused {
+                    if response.clicked() || response.drag_started() {
+                        actions.push(Action::Select(tab));
+                    }
+                    if page_has_keys {
+                        response.surrender_focus();
+                    }
+                    ui.painter().rect_filled(
+                        response.rect,
+                        0.0,
+                        Color32::from_black_alpha(UNFOCUSED_SHADE),
+                    );
+                }
+                grid_rect = Some(response.rect);
+                if rt.view.paste_image {
+                    self.paste_image.request(ctx, tab);
+                }
+                // Typing goes to the terminal. egui drops a widget's
+                // focus on any press outside it — the rail, the
+                // taskbar, a header button — and the keys typed after
+                // that went nowhere until the terminal was clicked
+                // again. So it takes the keyboard back whenever nothing
+                // else is meant to hold it: a text field (the search
+                // bar, a settings input) or an overlay that reads keys
+                // of its own. Only when it has lost it, since each
+                // request interrupts IME input.
+                if focused && (self.focus_terminal || terminal_lost_keys(ctx, response.id, overlay))
+                {
+                    response.request_focus();
+                    self.focus_terminal = false;
+                }
+                // The prompt whose turn is in view, once its own row
+                // has scrolled out of sight.
+                let pinned = (!covering)
+                    .then_some(())
+                    .and(self.claude.prompts_of(tab))
+                    .and_then(|history| {
+                        rt.prompt_bar
+                            .get(session.content_seq(), history, || {
+                                let rows = session.viewport_rows();
+                                prompt_bar::owner(history, &rows, |matches| {
+                                    session.find_above(
+                                        prompt_bar::SEARCH_ABOVE,
+                                        &prompt_bar::PROMPT_MARKS,
+                                        |row, shaded| matches(row, shaded),
+                                    )
+                                })
+                            })
+                            .map(|i| history[i].as_str())
+                    });
+                let size = session.size();
+                let ppp = ctx.pixels_per_point();
+                let cell = egui::vec2(
+                    f32::from(size.cell_width) / ppp,
+                    f32::from(size.cell_height) / ppp,
+                );
+                let grid_right =
+                    (response.rect.min.x + f32::from(size.cols) * cell.x).min(response.rect.max.x);
+                match pinned {
+                    Some(prompt) => {
+                        if prompt_bar::show(
+                            ctx,
+                            &self.chrome,
+                            response.rect,
+                            grid_right,
+                            cell.y,
+                            self.shared.font_size,
+                            tab,
+                            prompt,
+                        ) {
+                            self.focus_terminal = true;
+                        }
+                    }
+                    None => prompt_bar::hide(ctx, tab),
+                }
+                // A copy button at the end of each prompt sent in view,
+                // below the bar's row while it is up.
+                let agent = if self.claude.state_of(tab) != claude_watch::ClaudeState::None {
+                    Some((
+                        prompt_copy::Agent::Claude,
+                        self.claude.prompts_of(tab).unwrap_or(&[]),
+                    ))
+                } else {
+                    self.codex
+                        .prompts_of(tab)
+                        .map(|history| (prompt_copy::Agent::Codex, history))
+                };
+                match agent.filter(|_| !covering) {
+                    Some((agent, history)) => {
+                        let from = usize::from(pinned.is_some());
+                        let found =
+                            rt.prompt_copy
+                                .get(session.content_seq(), agent, history, from, || {
+                                    session.viewport_rows()
+                                });
+                        if prompt_copy::show(
+                            ctx,
+                            &self.chrome,
+                            response.rect,
+                            size.cols,
+                            cell,
+                            tab,
+                            found,
+                            history,
+                        ) {
+                            self.focus_terminal = true;
+                        }
+                    }
+                    None => rt.prompt_copy.clear(),
+                }
+            } else {
+                ui.centered_and_justified(|ui| {
+                    ui.label("no session");
+                });
+            }
+        } else if walking && focused {
+            // A walk passing over a tab that has not started: its saved
+            // scrollback, read-only, until Ctrl comes up.
+            if self.walk_preview.as_ref().is_none_or(|p| p.tab != tab) {
+                let dump = state::load_snapshot(&self.paths, tab);
+                self.walk_preview = Some(walk::Preview::new(tab, dump.as_deref()));
+            }
+            if let Some(preview) = &self.walk_preview {
+                let rect = ui.available_rect_before_wrap();
+                preview.show(ui, rect, &self.chrome, self.shared.font_size);
+            }
+        }
+        grid_rect
+    }
+
+    /// One window's frame: titlebar, rail, terminals, overlays, and the
+    /// actions they produced. Drawn for the first window and again, with
+    /// its focus swapped in, for each other ([`windows`]).
+    fn window_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        // The first window's drops are taken with the rest of its frame;
+        // another window's arrive in its own input. (Wayland drags are
+        // tracked for the first window only: `wayland_dnd`.)
+        if self.current_window.is_some() {
+            let paths: Vec<PathBuf> = ctx.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .map(|f| f.path().to_path_buf())
+                    .collect()
+            });
+            self.deliver_drop(&ctx, paths, None);
+        }
+        let mut actions = self.shortcuts(&ctx);
+
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+        if let Some(cursors) = &mut self.cursors {
+            cursors.keep();
+        }
+        if self.frameless && !ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
+            self.maximize.update(&ctx);
+            let maximized = self.maximize.is_on(&ctx);
+            titlebar::resize_edges(&ctx, maximized);
+            titlebar::outline(&ctx, &self.chrome, maximized);
+            let title = match self.current_window {
+                Some(k) => format!("Giverny {}", k + 2),
+                None if self.attention > 0 => format!("Giverny ({})", self.attention),
+                None => "Giverny".to_string(),
+            };
+            egui::Panel::top(self.panel_id("titlebar"))
+                .exact_size(titlebar::HEIGHT)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    titlebar::show(ui, &title, &self.chrome, &mut self.maximize)
+                });
+        }
+
+        if !self.rail_hidden {
+            egui::Panel::left(self.panel_id("rail"))
+                .resizable(true)
+                .default_size(
+                    self.layout
+                        .rail_width_in(RAIL_MIN..=RAIL_MAX)
+                        .unwrap_or(240.0),
+                )
+                .size_range(RAIL_MIN..=RAIL_MAX)
+                .show(ui, |ui| {
+                    actions.extend(rail::show(self, ui));
+                });
+        }
+        if self.current_window.is_none() {
+            self.track_layout(&ctx);
+        }
+
+        for action in actions.drain(..) {
+            self.apply(&ctx, action);
+        }
+
+        // A see-through window paints the area around the grid itself, so
+        // that no pixel has two translucent layers on it: the panel's fill
+        // under the grid's would show the desktop through both at once.
+        let opacity = self.shared.opacity;
+        let mut central = egui::CentralPanel::default();
+        if opacity < 1.0 {
+            central =
+                central.frame(egui::Frame::central_panel(ui.style()).fill(Color32::TRANSPARENT));
+        }
+        let mut backdrop = None;
+        let mut grid_rects: Vec<egui::Rect> = Vec::new();
+        let mut solid = false;
+        let panel = central.show(ui, |ui| {
+            if opacity < 1.0 {
+                backdrop = Some((ui.painter().add(egui::Shape::Noop), ui.painter().clone()));
+            }
+            // Settings take the terminal's place, so the rail stays visible
+            // and changes to it can be watched landing. The shell behind is
+            // untouched and keeps running.
+            if self.settings.is_some() && self.overlay_here() {
+                // Solid: a screen of text and controls read against the
+                // wallpaper would be the hardest thing in the app to read.
+                solid = true;
+                let acts = settings_ui::settings_ui(self, ui);
+                actions.extend(acts);
+                return;
+            }
+            let Some(active) = self.ws.active else {
+                ui.centered_and_justified(|ui| {
+                    ui.label(if self.current_window.is_some() {
+                        "pick a row in the rail to show it here, or Ctrl+Shift+T for a new one"
+                    } else {
+                        "no tabs — Ctrl+Shift+T opens one"
+                    });
+                });
+                return;
+            };
+
+            // Category accent strip above the pane: you always know where you
+            // are. A split's headers carry it instead, on the focused one.
+            let split = self.ws.group_of(active).is_some();
+            let accent = self
+                .ws
+                .tab(active)
+                .and_then(|t| self.ws.category(t.category))
+                .map(|c| self.chrome.category(c.color_index))
+                .unwrap_or(Color32::GRAY);
+            if !split {
+                let (strip, _) = ui.allocate_exact_size(
+                    egui::Vec2::new(ui.available_width(), 3.0),
+                    egui::Sense::hover(),
+                );
+                ui.painter().rect_filled(strip, 0.0, accent);
+            }
+
+            // Files hovering over the window: say what a drop will do, so a
+            // drag is not a guess. On X11 winit counts the files but reports
+            // no position, so the destination is the active tab; on Wayland
+            // we track the drag ourselves and can name the tab under the
+            // pointer instead.
+            let hovering = ctx.input(|i| i.raw.hovered_files.len());
+            if hovering > 0 || self.drag_hover.is_some() {
+                let target = self
+                    .drag_hover
+                    .and_then(|p| self.tab_at(p).or_else(|| self.pane_at(p)))
+                    .unwrap_or(active);
+                let into = self
+                    .ws
+                    .tab(target)
+                    .map(|t| t.display_title(&self.cfg.titles))
+                    .unwrap_or_default();
+                let what = match hovering {
+                    0 => "drop into".to_string(),
+                    1 => "drop 1 path into".to_string(),
+                    n => format!("drop {n} paths into"),
+                };
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{what}  {into}"))
+                            .font(egui::FontId::monospace(11.0))
+                            .color(self.chrome.accent),
+                    );
+                });
+            }
+
+            let area = ui.available_rect_before_wrap();
+            let panes = panes::layout(self, area);
+            self.pane_rects = panes.iter().map(|p| (p.body, p.tab)).collect();
+            self.pane_areas = panes
+                .iter()
+                .map(|p| {
+                    let r = p.header.map_or(p.body, |h| h.union(p.body));
+                    (
+                        p.tab,
+                        giverny_core::panes::Area::new(r.min.x, r.min.y, r.width(), r.height()),
+                    )
+                })
+                .collect();
+            for pane in &panes {
+                let focused = pane.tab == active;
+                if let Some(h) = pane.header {
+                    panes::header(self, ui, h, pane.tab, focused, &mut actions);
+                }
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(pane.body)
+                        .id_salt(("pane", pane.tab.0))
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                if let Some(r) =
+                    self.show_terminal(&ctx, &mut child, pane.tab, focused, &mut actions)
+                {
+                    grid_rects.push(r);
+                }
+            }
+            if let Some(tab) = panes::take_drag(ui.ctx()) {
+                self.dragging = Some(tab);
+                self.dragging_one = true;
+            }
+            panes::dividers(self, ui, area);
+            self.rail_drop_on_panes(ui, &panes, &mut actions);
+            ui.advance_cursor_after_rect(area);
+        });
+        if let Some((slot, painter)) = backdrop {
+            let outer = panel.response.rect;
+            let shape = if solid {
+                egui::Shape::rect_filled(outer, 0.0, self.chrome.panel)
+            } else {
+                let fill = giverny_term::render::opacity::see_through(self.chrome.panel, opacity);
+                egui::Shape::Vec(
+                    around(outer, &grid_rects)
+                        .into_iter()
+                        .map(|r| egui::Shape::rect_filled(r, 0.0, fill))
+                        .collect(),
+                )
+            };
+            painter.with_clip_rect(outer).set(slot, shape);
+        }
+
+        // A rail drag released anywhere neither the rail nor a terminal
+        // took it ends here.
+        self.paint_drag_chip(&ctx);
+        if ctx.input(|i| i.pointer.any_released()) {
+            self.dragging = None;
+            self.dragging_one = false;
+        }
+        if self.overlay_here() {
+            actions.extend(overlays::palette_ui(self, &ctx));
+            actions.extend(overlays::sessions_ui(self, &ctx));
+            actions.extend(keymap::overlay_ui(self, &ctx));
+        }
+
+        for action in actions {
+            self.apply(&ctx, action);
+        }
+        self.settle_windows();
+
+        // The window with the keyboard says whether a walk's Ctrl is held.
+        let (focused, ctrl) = ctx.input(|i| (i.focused, i.modifiers.ctrl));
+        if focused {
+            self.walk_held = Some(walk::still_held(ctrl, true));
+        }
+    }
+
+    /// An id for one of a window's panels: the bare name in the first
+    /// window, where egui has remembered the rail's width under it all
+    /// along, and salted with the window in the others so each keeps its own.
+    fn panel_id(&self, name: &'static str) -> egui::Id {
+        match self.current_window {
+            None => egui::Id::unique(name),
+            Some(k) => egui::Id::unique((name, self.windows[k].key)),
+        }
+    }
+
+    /// Whether the window being drawn is the one showing the open overlay.
+    pub fn overlay_here(&self) -> bool {
+        self.overlay_owner == self.current_window
+    }
+
+    /// Trade the window being drawn for extra window `k`, or back.
+    fn swap_window(&mut self, k: usize) {
+        let w = &mut self.windows[k];
+        self.ws.swap_focus(&mut w.focus);
+        std::mem::swap(&mut self.row_rects, &mut w.row_rects);
+        std::mem::swap(&mut self.pane_rects, &mut w.pane_rects);
+        std::mem::swap(&mut self.pane_areas, &mut w.pane_areas);
+        std::mem::swap(&mut self.focus_terminal, &mut w.focus_terminal);
+        std::mem::swap(&mut self.maximize, &mut w.maximize);
+        std::mem::swap(&mut self.rail_hidden, &mut w.rail_hidden);
+        self.current_window = match self.current_window {
+            Some(c) if c == k => None,
+            _ => Some(k),
+        };
+    }
+
+    /// A row chosen in the window being drawn leaves every other window.
+    fn settle_windows(&mut self) {
+        let mut parked: Vec<&mut giverny_core::tabs::Focus> =
+            self.windows.iter_mut().map(|w| &mut w.focus).collect();
+        windows::settle(&self.ws, &mut parked);
+    }
+
+    /// The number a window goes by: 1 for the first, then in opening order.
+    pub fn window_number(&self) -> usize {
+        self.current_window.map_or(1, |k| k + 2)
+    }
+
+    /// The other window showing `tab`'s row, by number, if one does.
+    pub fn shown_elsewhere(&self, tab: TabId) -> Option<usize> {
+        self.windows.iter().enumerate().find_map(|(j, w)| {
+            let a = w.focus.active?;
+            self.ws.same_row(a, tab).then(|| {
+                if self.current_window == Some(j) {
+                    1
+                } else {
+                    j + 2
+                }
+            })
+        })
+    }
+
+    /// Every window's number, for "move to window" menus.
+    pub fn window_numbers(&self) -> Vec<usize> {
+        (1..=self.windows.len() + 1).collect()
+    }
+
+    /// Draw each extra window, its focus swapped in for the length of it.
+    fn draw_extra_windows(&mut self, ctx: &egui::Context) {
+        let mut k = 0;
+        while k < self.windows.len() {
+            let vid = self.windows[k].viewport_id();
+            let size = self.windows[k].size.unwrap_or([1100.0, 760.0]);
+            let mut builder = egui::ViewportBuilder::default()
+                .with_app_id("giverny")
+                .with_title(format!("Giverny {}", k + 2))
+                .with_icon(icon::icon_data(16))
+                .with_min_inner_size([480.0, 320.0])
+                .with_decorations(!self.frameless);
+            // Sized once, when it opens: a size set every frame would undo
+            // every resize.
+            if !ctx.memory(|m| {
+                m.data
+                    .get_temp::<bool>(egui::Id::unique(("opened", vid)))
+                    .unwrap_or(false)
+            }) {
+                builder = builder.with_inner_size(size);
+                ctx.memory_mut(|m| m.data.insert_temp(egui::Id::unique(("opened", vid)), true));
+            }
+            if self.see_through {
+                builder = builder.with_transparent(true);
+            }
+            let pending = std::mem::take(&mut self.windows[k].pending);
+            self.swap_window(k);
+            for action in pending {
+                self.apply(ctx, action);
+            }
+            ctx.show_viewport_immediate(vid, builder, |ui, _class| {
+                if let Some(cap) = &mut self.windows[k].capture {
+                    cap.on_frame(ui.ctx());
+                    if cap.done() {
+                        self.windows[k].capture = None;
+                    }
+                }
+                self.window_ui(ui);
+                let zoom = ui.ctx().zoom_factor();
+                let (close, rect) = ui
+                    .ctx()
+                    .input(|i| (i.viewport().close_requested(), i.viewport_rect()));
+                let size = rect.size() * zoom;
+                if size.x > 0.0 && size.y > 0.0 && self.windows[k].size != Some([size.x, size.y]) {
+                    self.windows[k].size = Some([size.x, size.y]);
+                    self.state_dirty = true;
+                }
+                if close {
+                    self.windows[k].closing = true;
+                }
+            });
+            self.swap_window(k);
+            if self.windows[k].closing {
+                self.close_window(k);
+            } else {
+                k += 1;
+            }
+        }
+    }
+
+    /// Close extra window `k`. Its rows stay in the rail, shown nowhere
+    /// until picked.
+    fn close_window(&mut self, k: usize) {
+        self.windows.remove(k);
+        self.overlay_owner = match self.overlay_owner {
+            Some(o) if o == k => None,
+            Some(o) if o > k => Some(o - 1),
+            o => o,
+        };
+        self.state_dirty = true;
+    }
+
+    /// Open a window. With a row, that row moves into it; without, it opens
+    /// on a new terminal in the category of the current one.
+    fn open_window(&mut self, ctx: &egui::Context, row: Option<TabId>) {
+        let key = self.next_window_key;
+        self.next_window_key += 1;
+        let mut w = windows::Extra::new(key, None);
+        match row {
+            Some(tab) => w.pending.push(Action::Select(self.ws.row_target(tab))),
+            None => {
+                let category = self
+                    .ws
+                    .active_tab()
+                    .map(|t| t.category)
+                    .or_else(|| self.ws.categories.first().map(|c| c.id));
+                if let Some(category) = category {
+                    w.pending.push(Action::NewTab {
+                        category,
+                        cwd: None,
+                    });
+                }
+            }
+        }
+        self.windows.push(w);
+        self.state_dirty = true;
+        ctx.request_repaint();
+    }
+
+    /// Show `tab`'s row in window `number`, taking it from wherever it is.
+    fn move_to_window(&mut self, ctx: &egui::Context, tab: TabId, number: usize) {
+        if number == self.window_number() {
+            self.apply(ctx, Action::Select(tab));
+            return;
+        }
+        let slot = if number == 1 {
+            self.current_window
+        } else {
+            Some(number - 2)
+        };
+        let Some(slot) = slot.filter(|&k| k < self.windows.len()) else {
+            return;
+        };
+        // That window's focus in, choose there, settle, and back: the
+        // window being drawn gives the row up as any other would.
+        self.ws.swap_focus(&mut self.windows[slot].focus);
+        self.ws.set_active(self.ws.row_target(tab));
+        let mut parked: Vec<&mut giverny_core::tabs::Focus> =
+            self.windows.iter_mut().map(|w| &mut w.focus).collect();
+        windows::settle(&self.ws, &mut parked);
+        self.ws.swap_focus(&mut self.windows[slot].focus);
+        self.focus_terminal = true;
+        ctx.request_repaint();
+    }
+
     fn shortcuts(&mut self, ctx: &egui::Context) -> Vec<Action> {
         let mut actions = Vec::new();
         // A worker page takes the keyboard while its tab shows it: Esc and
@@ -4055,6 +5423,50 @@ impl App {
             }
             if i.consume_key(cs, Key::A) {
                 actions.push(Action::JumpAttention);
+            }
+            if i.consume_key(cs, Key::N) {
+                actions.push(Action::NewWindow);
+            }
+            if i.consume_key(cs, Key::B) {
+                actions.push(Action::ToggleRail);
+            }
+            if let Some(id) = self.ws.active {
+                use giverny_core::panes::{Axis, Direction};
+                if i.consume_key(cs, Key::D) {
+                    actions.push(Action::Split {
+                        from: id,
+                        axis: Axis::Row,
+                        before: false,
+                    });
+                }
+                if i.consume_key(cs, Key::S) {
+                    actions.push(Action::Split {
+                        from: id,
+                        axis: Axis::Column,
+                        before: false,
+                    });
+                }
+                // The rest only mean something in a split; elsewhere the
+                // keys belong to the terminal.
+                let split = self.ws.group_of(id).is_some();
+                if split && i.consume_key(cs, Key::Z) {
+                    actions.push(Action::ToggleZoom(id));
+                }
+                // With Alt the divider moves; without, the focus. Alt first:
+                // a chord without it matches one with it too.
+                for (key, dir) in [
+                    (Key::ArrowLeft, Direction::Left),
+                    (Key::ArrowRight, Direction::Right),
+                    (Key::ArrowUp, Direction::Up),
+                    (Key::ArrowDown, Direction::Down),
+                ] {
+                    if split && i.consume_key(cs | Modifiers::ALT, key) {
+                        actions.push(Action::ResizePane(dir));
+                    }
+                    if split && i.consume_key(cs, key) {
+                        actions.push(Action::FocusPane(dir));
+                    }
+                }
             }
             if i.consume_key(cs, Key::P) {
                 actions.push(Action::TogglePalette);
@@ -4130,6 +5542,10 @@ impl eframe::App for App {
         translucency::clear_color(self.see_through)
     }
 
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        ime::drop_idle_preedits(&mut raw_input.events, &mut self.ime_composing);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         count_frame(ui.ctx());
         // Documentation capture (GIVERNY_CAPTURE); no-op otherwise.
@@ -4198,17 +5614,27 @@ impl eframe::App for App {
             }
         }
 
-        let effects = self.claude.tick(&shell_pids, self.ws.active, &titles);
+        let shown = self.ws.visible();
+        let effects = self.claude.tick(&shell_pids, shown.clone(), &titles);
         for msg in effects.codex {
             let Some(id) = claude_watch::ClaudeWatch::tab_id_of(&msg) else {
                 continue;
             };
             let Some(tab) = self.ws.tab(id) else { continue };
+            match msg.hook_event() {
+                Some("SessionEnd")
+                    if self
+                        .park
+                        .end_is_quiet(id, self.rt.contains_key(&id), Instant::now()) =>
+                {
+                    continue;
+                }
+                Some("SessionStart") => self.park.agent_started(id, Instant::now()),
+                _ => {}
+            }
             let distro = msg.wsl_distro.clone().or_else(|| tab.wsl_distro.clone());
             let before = self.codex.state_of(id);
-            if let Some(captured) = self
-                .codex
-                .handle(&msg, id, distro, self.ws.active == Some(id))
+            if let Some(captured) = self.codex.handle(&msg, id, distro, shown.contains(&id))
                 && let Some(tab) = self.ws.tab_mut(id)
             {
                 tab.agent_session = captured;
@@ -4218,7 +5644,7 @@ impl eframe::App for App {
             }
             let after = self.codex.state_of(id);
             if self.cfg.behavior.notifications
-                && self.ws.active != Some(id)
+                && !shown.contains(&id)
                 && after != before
                 && matches!(
                     after,
@@ -4234,10 +5660,10 @@ impl eframe::App for App {
                 desktop_notify(summary.into(), titles.get(&id).cloned().unwrap_or_default());
             }
         }
-        if let Some(active) = self.ws.active
-            && self.codex.state_of(active) == giverny_core::agent::AgentState::DoneUnseen
-        {
-            self.codex.attended(active);
+        for &id in &shown {
+            if self.codex.state_of(id) == giverny_core::agent::AgentState::DoneUnseen {
+                self.codex.attended(id);
+            }
         }
         self.show_attention(&ctx, frame);
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
@@ -4255,7 +5681,16 @@ impl eframe::App for App {
         self.come_forward(&ctx);
         self.watch_for_limits();
         self.note_unseen_turns();
+        let now = Instant::now();
         for (id, session, config_dir) in effects.captured {
+            // A parked tab's agent ending is the park, not the conversation:
+            // the tab keeps it, to resume.
+            if session.is_none() && self.park.end_is_quiet(id, self.rt.contains_key(&id), now) {
+                continue;
+            }
+            if session.is_some() {
+                self.park.agent_started(id, now);
+            }
             if let Some(tab) = self.ws.tab_mut(id) {
                 if session.is_some() {
                     tab.agent_session = None;
@@ -4286,333 +5721,17 @@ impl eframe::App for App {
                 + Duration::from_millis(500),
         );
 
-        let mut actions = self.shortcuts(&ctx);
-
-        #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
-        if let Some(cursors) = &mut self.cursors {
-            cursors.keep();
-        }
-        if self.frameless && !ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
-            self.maximize.update(&ctx);
-            let maximized = self.maximize.is_on(&ctx);
-            titlebar::resize_edges(&ctx, maximized);
-            titlebar::outline(&ctx, &self.chrome, maximized);
-            let title = if self.attention > 0 {
-                format!("Giverny ({})", self.attention)
-            } else {
-                "Giverny".to_string()
-            };
-            egui::Panel::top("titlebar")
-                .exact_size(titlebar::HEIGHT)
-                .resizable(false)
-                .show_separator_line(false)
-                .frame(egui::Frame::NONE)
-                .show(ui, |ui| {
-                    titlebar::show(ui, &title, &self.chrome, &mut self.maximize)
-                });
-        }
-
-        egui::Panel::left("rail")
-            .resizable(true)
-            .default_size(
-                self.layout
-                    .rail_width_in(RAIL_MIN..=RAIL_MAX)
-                    .unwrap_or(240.0),
-            )
-            .size_range(RAIL_MIN..=RAIL_MAX)
-            .show(ui, |ui| {
-                actions.extend(rail::show(self, ui));
-            });
-        self.track_layout(&ctx);
-
-        for action in actions.drain(..) {
-            self.apply(&ctx, action);
-        }
-
-        // A see-through window paints the area around the grid itself, so
-        // that no pixel has two translucent layers on it: the panel's fill
-        // under the grid's would show the desktop through both at once.
-        let opacity = self.shared.opacity;
-        let mut central = egui::CentralPanel::default();
-        if opacity < 1.0 {
-            central =
-                central.frame(egui::Frame::central_panel(ui.style()).fill(Color32::TRANSPARENT));
-        }
-        let mut backdrop = None;
-        let mut grid_rect = None;
-        let mut solid = false;
-        let panel = central.show(ui, |ui| {
-            if opacity < 1.0 {
-                backdrop = Some((ui.painter().add(egui::Shape::Noop), ui.painter().clone()));
-            }
-            // Settings take the terminal's place, so the rail stays visible
-            // and changes to it can be watched landing. The shell behind is
-            // untouched and keeps running.
-            if self.settings.is_some() {
-                // Solid: a screen of text and controls read against the
-                // wallpaper would be the hardest thing in the app to read.
-                solid = true;
-                let acts = settings_ui::settings_ui(self, ui);
-                actions.extend(acts);
-                return;
-            }
-            let Some(active) = self.ws.active else {
-                ui.centered_and_justified(|ui| {
-                    ui.label("no tabs — Ctrl+Shift+T opens one");
-                });
-                return;
-            };
-
-            // Category accent strip above the pane: you always know where you are.
-            let accent = self
-                .ws
-                .tab(active)
-                .and_then(|t| self.ws.category(t.category))
-                .map(|c| self.chrome.category(c.color_index))
-                .unwrap_or(Color32::GRAY);
-            let (strip, _) = ui.allocate_exact_size(
-                egui::Vec2::new(ui.available_width(), 3.0),
-                egui::Sense::hover(),
-            );
-            ui.painter().rect_filled(strip, 0.0, accent);
-
-            // Files hovering over the window: say what a drop will do, so a
-            // drag is not a guess. On X11 winit counts the files but reports
-            // no position, so the destination is the active tab; on Wayland
-            // we track the drag ourselves and can name the tab under the
-            // pointer instead.
-            let hovering = ctx.input(|i| i.raw.hovered_files.len());
-            if hovering > 0 || self.drag_hover.is_some() {
-                let target = self
-                    .drag_hover
-                    .and_then(|p| self.tab_at(p))
-                    .unwrap_or(active);
-                let into = self
-                    .ws
-                    .tab(target)
-                    .map(|t| t.display_title(&self.cfg.titles))
-                    .unwrap_or_default();
-                let what = match hovering {
-                    0 => "drop into".to_string(),
-                    1 => "drop 1 path into".to_string(),
-                    n => format!("drop {n} paths into"),
-                };
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!("{what}  {into}"))
-                            .font(egui::FontId::monospace(11.0))
-                            .color(self.chrome.accent),
-                    );
-                });
-            }
-
-            let exited = self.ws.tab(active).is_some_and(|t| t.exited);
-            if exited {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("process exited")
-                            .color(Color32::from_rgb(0xd9, 0xb5, 0x5f)),
-                    );
-                    if ui.small_button("respawn").clicked() {
-                        actions.push(Action::Respawn(active));
-                    }
-                });
-            }
-
-            // Lazy restore: a tab from a previous run spawns its shell on
-            // first focus, pre-seeded with its saved scrollback. Not while a
-            // keyboard walk is held over it: the walk may only be passing
-            // through, and the tab it stops on starts when Ctrl comes up.
-            let walking = self.walking();
-            if walk::starts_now(
-                self.rt.contains_key(&active),
-                self.ws.tab(active).is_some_and(|t| t.exited),
-                walking,
-            ) {
-                let preseed = state::load_snapshot(&self.paths, active)
-                    .map(|dump| format!("{dump}\x1b[0m\x1b[2m── restored ──\x1b[0m\r\n\r\n"));
-                self.spawn_session(&ctx, active, preseed);
-                // The tab had a live Claude conversation — resume it; or a
-                // full-screen app worth starting again.
-                self.queue_resume(active, &ctx);
-                self.queue_app_restore(active);
-            }
-
-            // The management panel takes the bottom of the terminal's area,
-            // once the tab's session is up. A worker page up in the tab is
-            // the row it shows, lit in the pane and named in its header.
-            let page_row = self
-                .page
-                .as_ref()
-                .filter(|p| p.tab == active)
-                .and_then(|p| p.row.clone());
-            let mut shown_line = None;
-            if self.cfg.claude.management_panel {
-                let (click, line) = management_panel::show(
-                    &mut self.agent_views,
-                    active,
-                    self.claude.agents.shown(active),
-                    page_row.as_ref(),
-                    management_panel::limit_for(
-                        &self.claude,
-                        active,
-                        self.limited.get(&active).map(|w| w.reopens),
-                        jiff::Timestamp::now(),
-                    ),
-                    &self.cfg.management_panel,
-                    &self.chrome,
-                    &mut self.shared,
-                    ui,
-                );
-                if let Some(click) = click {
-                    actions.push(Action::AgentRowClicked(active, Box::new(click)));
-                }
-                shown_line = line;
-            }
-
-            // With the management panel on, it stands in for Claude Code's
-            // own agent list: the list is kept out of the picture, in the
-            // tab's own Claude Code alone (the one in front of its shell; a
-            // claude in a multiplexer or a nested shell keeps its list).
-            let hide_list = self.cfg.claude.management_panel
-                && list_hide::own_claude(self.ws.tab(active).and_then(|t| t.foreground.as_deref()));
-            if let Some(rt) = self.rt.get_mut(&active) {
-                if let Some(page) = self.page.as_mut().filter(|p| p.tab == active) {
-                    // The tab shows a worker page in its terminal's place:
-                    // the same grid, under a header, and nothing reaches the
-                    // terminal under it.
-                    let drawn = page.show(ui, &mut self.shared, BACK_LABELS, self.chrome.accent);
-                    grid_rect = Some(drawn.rect);
-                    if drawn.back {
-                        actions.push(Action::ClosePage(active));
-                    }
-                    if page.header_closed {
-                        page.header_h = 0.0;
-                    } else {
-                        let head = match &shown_line {
-                            Some(line) => view_header::Head::of(line),
-                            None => view_header::Head::titled(&page.name),
-                        };
-                        let band = view_header::show(ui, drawn.rect, &head, &self.chrome, active);
-                        // The rows under it are the banner's: a header that
-                        // grew moves the entries down, next frame.
-                        if (band.height - page.header_h).abs() > 0.5 {
-                            page.header_h = band.height;
-                            ctx.request_repaint();
-                        }
-                        if band.closed {
-                            page.header_closed = true;
-                        }
-                    }
-                    prompt_bar::hide(&ctx, active);
-                } else if let Some(session) = &mut rt.session {
-                    // The wheel over the closed prompt bar scrolls the
-                    // terminal under it.
-                    rt.view.wheel_through([prompt_bar::layer(active)]);
-                    rt.view.hide_for = hide_list.then_some(list_hide::hidden_rows as fn(&str) -> _);
-                    rt.view.tail_for = hide_list.then_some(list_hide::tail_rows as fn(&str) -> _);
-                    let response = rt.view.show(ui, &mut self.shared, session);
-                    grid_rect = Some(response.rect);
-                    if rt.view.paste_image {
-                        self.paste_image.request(&ctx, active);
-                    }
-                    // Typing goes to the terminal. egui drops a widget's
-                    // focus on any press outside it — the rail, the
-                    // taskbar, a header button — and the keys typed after
-                    // that went nowhere until the terminal was clicked
-                    // again. So it takes the keyboard back whenever nothing
-                    // else is meant to hold it: a text field (the search
-                    // bar, a settings input) or an overlay that reads keys
-                    // of its own. Only when it has lost it, since each
-                    // request interrupts IME input.
-                    let overlay = self.palette.is_some()
-                        || self.session_picker.is_some()
-                        || self.keys_overlay.is_some()
-                        || self.rename.is_some();
-                    if self.focus_terminal || terminal_lost_keys(&ctx, response.id, overlay) {
-                        response.request_focus();
-                        self.focus_terminal = false;
-                    }
-                    // The prompt whose turn is in view, once its own row
-                    // has scrolled out of sight.
-                    let pinned = self.claude.prompts_of(active).and_then(|history| {
-                        rt.prompt_bar
-                            .get(session.content_seq(), history, || {
-                                let rows = session.viewport_rows();
-                                prompt_bar::owner(history, &rows, |matches| {
-                                    session.find_above(
-                                        prompt_bar::SEARCH_ABOVE,
-                                        &prompt_bar::PROMPT_MARKS,
-                                        |row, shaded| matches(row, shaded),
-                                    )
-                                })
-                            })
-                            .map(|i| history[i].as_str())
-                    });
-                    match pinned {
-                        Some(prompt) => {
-                            let row = session.size().cell_height as f32 / ctx.pixels_per_point();
-                            if prompt_bar::show(
-                                &ctx,
-                                &self.chrome,
-                                response.rect,
-                                row,
-                                self.shared.font_size,
-                                active,
-                                prompt,
-                            ) {
-                                self.focus_terminal = true;
-                            }
-                        }
-                        None => prompt_bar::hide(&ctx, active),
-                    }
-                } else {
-                    ui.centered_and_justified(|ui| {
-                        ui.label("no session");
-                    });
-                }
-            } else if walking {
-                // A walk passing over a tab that has not started: its saved
-                // scrollback, read-only, until Ctrl comes up.
-                if self.walk_preview.as_ref().is_none_or(|p| p.tab != active) {
-                    let dump = state::load_snapshot(&self.paths, active);
-                    self.walk_preview = Some(walk::Preview::new(active, dump.as_deref()));
-                }
-                if let Some(preview) = &self.walk_preview {
-                    let rect = ui.available_rect_before_wrap();
-                    preview.show(ui, rect, &self.chrome, self.shared.font_size);
-                }
-            }
-        });
-        if let Some((slot, painter)) = backdrop {
-            let outer = panel.response.rect;
-            let shape = if solid {
-                egui::Shape::rect_filled(outer, 0.0, self.chrome.panel)
-            } else {
-                let fill = giverny_term::render::opacity::see_through(self.chrome.panel, opacity);
-                egui::Shape::Vec(
-                    around(outer, grid_rect)
-                        .into_iter()
-                        .map(|r| egui::Shape::rect_filled(r, 0.0, fill))
-                        .collect(),
-                )
-            };
-            painter.with_clip_rect(outer).set(slot, shape);
-        }
-
-        actions.extend(overlays::palette_ui(self, &ctx));
-        actions.extend(overlays::sessions_ui(self, &ctx));
-        actions.extend(keymap::overlay_ui(self, &ctx));
-
-        for action in actions {
-            self.apply(&ctx, action);
+        self.walk_held = None;
+        self.window_ui(ui);
+        self.draw_extra_windows(&ctx);
+        if !self.windows.is_empty() {
+            giverny_term::pace::note_focus(self.walk_held.is_some());
         }
 
         // A keyboard walk ends the way Alt+Tab does: when Ctrl comes up, or
-        // when the window stops being the one receiving keys at all.
+        // when no window is receiving keys at all.
         if self.walking() {
-            let holding = ctx.input(|i| walk::still_held(i.modifiers.ctrl, i.focused));
-            if holding {
+            if self.walk_held == Some(true) {
                 // Modifier releases arrive as events on every platform we
                 // support, but a missed one would strand the walk open.
                 ctx.request_repaint_after(Duration::from_millis(250));
@@ -4833,7 +5952,17 @@ fn codex_doctor() {
         }
     );
     let target = giverny_codex::Target::native(&cfg.executable, &cfg.home);
-    println!("  executable {}", target.executable);
+    match target.program() {
+        Some(found) if found.as_os_str() == target.executable.as_str() => {
+            println!("  executable {}", found.display())
+        }
+        Some(found) => println!(
+            "  executable {} (configured: {})",
+            found.display(),
+            target.executable
+        ),
+        None => println!("  executable {} (not found)", target.executable),
+    }
     println!(
         "  version    {}",
         giverny_codex::version(&target).unwrap_or_else(|e| format!("unavailable: {e}"))
@@ -5236,6 +6365,7 @@ fn fresh_nonce(salt: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_frame::RunFrame;
 
     /// A bare word the binary does not know is a command, and is refused;
     /// flags and anything that reads as a path still open the window.
@@ -5330,7 +6460,7 @@ mod tests {
                 ..Default::default()
             };
             let mut lost = false;
-            let _ = ctx.run_ui(input, |ui| {
+            let _ = ctx.run_frame(input, |ui| {
                 let _ = ui.button("row");
                 if with_field {
                     ui.add(egui::TextEdit::singleline(text)).request_focus();
@@ -5366,14 +6496,14 @@ mod tests {
         assert!(!frame(vec![], true, &mut text));
         assert!(ctx.text_edit_focused());
         // An overlay reading its own keys: left alone.
-        assert!(!terminal_lost_keys(&ctx, egui::Id::new("term"), true));
+        assert!(!terminal_lost_keys(&ctx, egui::Id::unique("term"), true));
     }
 
     #[test]
     fn the_backdrop_tiles_around_the_grid_exactly() {
         let outer = egui::Rect::from_min_max(egui::pos2(240.0, 0.0), egui::pos2(1280.0, 820.0));
         let grid = egui::Rect::from_min_max(egui::pos2(248.0, 14.0), egui::pos2(1272.0, 812.0));
-        let parts = around(outer, Some(grid));
+        let parts = around(outer, &[grid]);
         assert_eq!(parts.len(), 4);
         let area: f32 = parts.iter().map(|r| r.area()).sum();
         assert_eq!(area, outer.area() - grid.area(), "gaps or overlaps");
@@ -5383,7 +6513,14 @@ mod tests {
                 assert!(!a.shrink(0.01).intersects(b.shrink(0.01)), "parts overlap");
             }
         }
-        assert_eq!(around(outer, None), vec![outer]);
+        assert_eq!(around(outer, &[]), vec![outer]);
+
+        // Two terminals side by side: the gap between them is filled too.
+        let left = egui::Rect::from_min_max(egui::pos2(248.0, 14.0), egui::pos2(700.0, 812.0));
+        let right = egui::Rect::from_min_max(egui::pos2(704.0, 14.0), egui::pos2(1272.0, 812.0));
+        let parts = around(outer, &[left, right]);
+        let area: f32 = parts.iter().map(|r| r.area()).sum();
+        assert_eq!(area, outer.area() - left.area() - right.area());
     }
 
     #[test]
@@ -5418,7 +6555,8 @@ mod tests {
             backend: eframe::wgpu::Backend::Vulkan,
             subgroup_min_size: 8,
             subgroup_max_size: 8,
-            transient_saves_memory: false,
+            transient_saves_memory: Some(false),
+            limit_bucket: None,
         };
         assert_eq!(renderer_for(None), eframe::Renderer::Glow);
         assert_eq!(

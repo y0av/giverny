@@ -35,13 +35,36 @@ pub struct CodexTab {
     pub session_id: Option<String>,
     ended: HashSet<String>,
     last_event_at: Option<u64>,
+    /// Times the agent came to rest: a session started, a turn ended.
+    rests: u64,
+    /// The user's prompts in this session, oldest first, in full (at most
+    /// [`PROMPT_HISTORY`]): from the `UserPromptSubmit` hook, and read back
+    /// from the session's rollout file when it is resumed.
+    pub prompts: Vec<String>,
+    /// Which read of the rollout file is the latest: an older one that
+    /// lands late is dropped.
+    prompts_read: u64,
+}
+
+impl CodexTab {
+    /// Times this tab's agent came to rest: a session started or a turn
+    /// ended.
+    pub fn rests(&self) -> u64 {
+        self.rests
+    }
 }
 
 pub enum Answer {
     Usage(Target, Result<AccountUsage, String>),
     Target(Target),
     Resume(TabId, String, Result<serde_json::Value, String>),
+    /// A tab's session's prompts read from its rollout file: the tab, the
+    /// session, which read it was, and the prompts.
+    Prompts(TabId, String, u64, Vec<String>),
 }
+
+/// The most prompts a tab keeps, as for Claude.
+const PROMPT_HISTORY: usize = crate::claude_watch::PROMPT_HISTORY;
 
 pub struct ReadyResume {
     pub id: TabId,
@@ -214,6 +237,12 @@ impl CodexWatch {
         });
     }
 
+    /// This tab's prompts, oldest first, while Codex runs in it.
+    pub fn prompts_of(&self, id: TabId) -> Option<&[String]> {
+        let tab = self.tabs.get(&id)?;
+        (tab.state != AgentState::None).then_some(&tab.prompts[..])
+    }
+
     pub fn state_of(&self, id: TabId) -> AgentState {
         self.tabs.get(&id).map(|t| t.state).unwrap_or_default()
     }
@@ -277,6 +306,47 @@ impl CodexWatch {
         let capture = matches!(msg.hook_event(), Some("SessionStart" | "UserPromptSubmit"))
             || tab.session_id.is_none();
         tab.session_id = Some(sid.into());
+        if matches!(msg.hook_event(), Some("SessionStart" | "Stop")) {
+            tab.rests += 1;
+        }
+        match msg.hook_event() {
+            // A new conversation starts with none; a resumed or forked one
+            // has its own, in the rollout file. A compaction keeps them.
+            Some("SessionStart") => {
+                let source = msg.event.get("source").and_then(|v| v.as_str());
+                if source != Some("compact") {
+                    tab.prompts.clear();
+                    tab.prompts_read += 1;
+                }
+                let path = msg.event.get("transcript_path").and_then(|v| v.as_str());
+                if let (Some("resume" | "fork"), Some(path)) = (source, path) {
+                    let path = match &distro {
+                        Some(d) => giverny_claude::wsl::unc_path(d, path),
+                        None => PathBuf::from(path),
+                    };
+                    let (tx, generation, read) =
+                        (self.tx.clone(), self.generation, tab.prompts_read);
+                    let sid = sid.to_string();
+                    let _ = std::thread::Builder::new()
+                        .name("giverny codex prompts".into())
+                        .spawn(move || {
+                            let prompts =
+                                giverny_codex::transcript::prompt_history(&path, PROMPT_HISTORY);
+                            let _ = tx.send((generation, Answer::Prompts(id, sid, read, prompts)));
+                        });
+                }
+            }
+            Some("UserPromptSubmit") => {
+                if let Some(prompt) = msg.event.get("prompt").and_then(|v| v.as_str())
+                    && !prompt.trim().is_empty()
+                {
+                    tab.prompts.push(prompt.to_string());
+                    let over = tab.prompts.len().saturating_sub(PROMPT_HISTORY);
+                    tab.prompts.drain(..over);
+                }
+            }
+            _ => {}
+        }
         tab.state = match msg.hook_event() {
             Some("SessionStart" | "Interrupt") => AgentState::Idle,
             Some("PreToolUse")
@@ -300,6 +370,8 @@ impl CodexWatch {
                 tab.ended.insert(sid.into());
                 tab.session_id = None;
                 tab.state = AgentState::None;
+                tab.prompts.clear();
+                tab.prompts_read += 1;
                 return Some(None);
             }
             _ => return None,
@@ -425,6 +497,14 @@ impl CodexWatch {
                     }
                 }
                 Answer::Resume(..) => resumes.push(answer),
+                Answer::Prompts(id, sid, read, found) => {
+                    if let Some(tab) = self.tabs.get_mut(&id)
+                        && tab.session_id.as_deref() == Some(sid.as_str())
+                        && tab.prompts_read == read
+                    {
+                        tab.prompts = merge_prompts(found, std::mem::take(&mut tab.prompts));
+                    }
+                }
             }
         }
         if cache_changed && let Some(path) = &self.cache_path {
@@ -447,6 +527,20 @@ impl CodexWatch {
         }
         resumes
     }
+}
+
+/// A session's prompts read from its file, then the ones its hooks told of
+/// while the read ran, less any the file already had: a prompt sent just as
+/// it was read is in both.
+fn merge_prompts(mut read: Vec<String>, heard: Vec<String>) -> Vec<String> {
+    let overlap = (0..=heard.len().min(read.len()))
+        .rev()
+        .find(|&n| read[read.len() - n..] == heard[..n])
+        .unwrap_or(0);
+    read.extend(heard.into_iter().skip(overlap));
+    let over = read.len().saturating_sub(PROMPT_HISTORY);
+    read.drain(..over);
+    read
 }
 
 fn unix_now() -> u64 {
@@ -486,6 +580,7 @@ pub fn resume_command(
     }
     let home = target.home.to_string_lossy();
     let cwd = cwd.to_string_lossy();
+    let executable = target.shell_executable();
     let quote = |s: &str| {
         if shell == ResumeShell::PowerShell {
             format!("'{}'", s.replace('\'', "''"))
@@ -493,7 +588,7 @@ pub fn resume_command(
             giverny_codex::quote(s)
         }
     };
-    if [home.as_ref(), cwd.as_ref(), target.executable.as_str()]
+    if [home.as_ref(), cwd.as_ref(), executable.as_str()]
         .iter()
         .any(|s| s.chars().any(char::is_control))
     {
@@ -502,7 +597,7 @@ pub fn resume_command(
     if shell == ResumeShell::Cmd {
         // Percent expansion and delayed expansion occur even inside quotes.
         // Refuse those uncommon filenames rather than reinterpret them.
-        if [home.as_ref(), cwd.as_ref(), target.executable.as_str()]
+        if [home.as_ref(), cwd.as_ref(), executable.as_str()]
             .iter()
             .any(|s| s.contains(['%', '!', '"', '^']))
         {
@@ -511,7 +606,7 @@ pub fn resume_command(
         return Some(
             format!(
                 "set \"CODEX_HOME={}\" && \"{}\" resume {} --cd \"{}\"\r",
-                home, target.executable, id, cwd
+                home, executable, id, cwd
             )
             .into_bytes(),
         );
@@ -521,7 +616,7 @@ pub fn resume_command(
             format!(
                 "$env:CODEX_HOME={}; & {} resume {} --cd {}\r",
                 quote(&home),
-                quote(&target.executable),
+                quote(&executable),
                 quote(id),
                 quote(&cwd)
             )
@@ -530,7 +625,7 @@ pub fn resume_command(
             format!(
                 "env CODEX_HOME={} {} resume {} --cd {}\r",
                 quote(&home),
-                quote(&target.executable),
+                quote(&executable),
                 quote(id),
                 quote(&cwd)
             )
@@ -545,6 +640,87 @@ mod tests {
     fn hook(event: &str, sid: &str) -> RelayMsg {
         serde_json::from_value(serde_json::json!({"provider":"codex","tab_id":"giverny-1","config_dir":"/home/test/.codex","event":{"session_id":sid,"hook_event_name":event,"cwd":"/tmp/project"}})).unwrap()
     }
+    #[test]
+    fn a_tab_keeps_its_prompts_and_reads_a_resumed_sessions_back() {
+        let mut watch = CodexWatch::new(
+            &CodexConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            None,
+        );
+        let sid = "01a144ed-3193-79d3-9569-4b9e28f3d9e4";
+        let prompt = |text: &str| {
+            let mut m = hook("UserPromptSubmit", sid);
+            m.event["prompt"] = text.into();
+            m
+        };
+        assert_eq!(watch.prompts_of(TabId(1)), None);
+        watch.handle(&hook("SessionStart", sid), TabId(1), None, false);
+        assert_eq!(watch.prompts_of(TabId(1)), Some(&[][..]));
+        watch.handle(&prompt("fix the build\nthen test"), TabId(1), None, false);
+        watch.handle(&prompt("   "), TabId(1), None, false);
+        watch.handle(&prompt("and lint"), TabId(1), None, false);
+        assert_eq!(
+            watch.prompts_of(TabId(1)).unwrap(),
+            ["fix the build\nthen test", "and lint"]
+        );
+
+        // A compaction keeps them.
+        let mut compact = hook("SessionStart", sid);
+        compact.event["source"] = "compact".into();
+        watch.handle(&compact, TabId(1), None, false);
+        assert_eq!(watch.prompts_of(TabId(1)).unwrap().len(), 2);
+
+        // Resumed: read back from the rollout file, with one sent while it
+        // was read kept once.
+        let path =
+            std::env::temp_dir().join(format!("giverny-codex-resume-{}.jsonl", std::process::id()));
+        let item = |text: &str| {
+            serde_json::json!({"type": "event_msg", "payload": {"type": "item_completed",
+                "item": {"type": "UserMessage", "content": [{"type": "text", "text": text}]}}})
+            .to_string()
+        };
+        std::fs::write(&path, format!("{}\n{}\n", item("old one"), item("new one"))).unwrap();
+        let mut resume = hook("SessionStart", sid);
+        resume.event["source"] = "resume".into();
+        resume.event["transcript_path"] = path.to_string_lossy().into_owned().into();
+        watch.handle(&resume, TabId(1), None, false);
+        assert_eq!(watch.prompts_of(TabId(1)), Some(&[][..]));
+        watch.handle(&prompt("new one"), TabId(1), None, false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while watch.prompts_of(TabId(1)).unwrap().len() < 2 && Instant::now() < deadline {
+            watch.answers();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(watch.prompts_of(TabId(1)).unwrap(), ["old one", "new one"]);
+
+        watch.handle(&hook("SessionEnd", sid), TabId(1), None, false);
+        assert_eq!(watch.prompts_of(TabId(1)), None);
+    }
+
+    #[test]
+    fn prompts_read_and_heard_meet_without_doubles() {
+        let v = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            merge_prompts(v(&["a", "b"]), v(&["b", "c"])),
+            v(&["a", "b", "c"])
+        );
+        assert_eq!(
+            merge_prompts(v(&["a", "b"]), v(&["c"])),
+            v(&["a", "b", "c"])
+        );
+        assert_eq!(merge_prompts(v(&["a"]), v(&[])), v(&["a"]));
+        assert_eq!(merge_prompts(v(&[]), v(&["a"])), v(&["a"]));
+        // A "yes" sent again is a new prompt only when the read did not end
+        // with it.
+        assert_eq!(
+            merge_prompts(v(&["yes", "no"]), v(&["yes"])),
+            v(&["yes", "no", "yes"])
+        );
+    }
+
     #[test]
     fn same_directory_does_not_mix_tabs_and_stale_events_are_ignored() {
         let mut watch = CodexWatch::new(

@@ -30,6 +30,9 @@ ureq = { version = "3.3.0", default-features = false, features = ["rustls"] }
 serde = { workspace = true, features = ["derive"] }
 # The window handle: Wayland drag-and-drop needs it, so does the taskbar badge.
 raw-window-handle = "0.6"
+# The window eframe opens, to ask its compositor for blur (src/blur.rs).
+# The version and features eframe already uses, so no new tree.
+winit = { version = "0.30.13", default-features = false }
 # Blocks on wgpu's adapter request before the window exists (`pick_renderer`).
 # The version eframe already uses, so no new tree.
 pollster = "0.4"
@@ -47,6 +50,12 @@ base64 = "0.22"
 # root; see src/wayland_dnd.rs.
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))'.dependencies]
 smithay-clipboard = "0.7.3"
+# Blur behind the window on Wayland (src/blur.rs): the standard
+# background-effect protocol, on winit's own connection. The versions and
+# features winit and smithay-client-toolkit already use, so no new tree.
+wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 # WSLg's GPU path is an OpenGL driver picked by name (src/wslg.rs); a child
 # process tries it on a windowless EGL context first. The version and feature
 # wgpu's GL backend already uses, so no new tree.

@@ -23,6 +23,22 @@ pub struct SaveState {
     pub font_size: f32,
     #[serde(default)]
     pub layout: Layout,
+    /// Windows besides the first, which keeps its focus in `workspace` and
+    /// its geometry in `layout` so a build from before windows restores it.
+    #[serde(default)]
+    pub windows: Vec<WindowSave>,
+}
+
+/// A second (or third…) window: what it shows and how big it was. Where it
+/// was is not kept, as for the first: Wayland places windows itself.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WindowSave {
+    #[serde(default)]
+    pub focus: crate::tabs::Focus,
+    #[serde(default)]
+    pub size: Option<[f32; 2]>,
+    #[serde(default)]
+    pub rail_hidden: bool,
 }
 
 fn default_font_size() -> f32 {
@@ -67,6 +83,9 @@ pub struct Layout {
     /// whole state file.
     #[serde(default)]
     pub settings_section: Option<String>,
+    /// The rail folded away (Ctrl+Shift+B), leaving only terminals.
+    #[serde(default)]
+    pub rail_hidden: bool,
 }
 
 /// What the rail groups tabs by.
@@ -172,6 +191,15 @@ impl Paths {
             .join(format!("{}.ansi", tab.0))
     }
 
+    /// The screen a parked agent tab shows: the last one its program drew
+    /// (`giverny_term::frozen`).
+    pub fn screen_file(&self, tab: TabId) -> PathBuf {
+        self.base
+            .join("state")
+            .join("snapshots")
+            .join(format!("{}.screen", tab.0))
+    }
+
     /// Hook events spooled while the app is closed (drained at launch).
     pub fn hook_spool(&self) -> PathBuf {
         self.base.join("state").join("hook-spool.jsonl")
@@ -212,7 +240,10 @@ pub fn load(paths: &Paths) -> Option<SaveState> {
     let path = paths.state_file();
     let bytes = std::fs::read(&path).ok()?;
     match serde_json::from_slice::<SaveState>(&bytes) {
-        Ok(state) if state.version <= STATE_VERSION => Some(state),
+        Ok(mut state) if state.version <= STATE_VERSION => {
+            state.workspace.normalize();
+            Some(state)
+        }
         Ok(state) => {
             tracing::warn!(
                 "state version {} is newer than {}",
@@ -248,8 +279,27 @@ pub fn load_snapshot(paths: &Paths, tab: TabId) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Remove both of a tab's saved views: its scrollback and its screen.
 pub fn remove_snapshot(paths: &Paths, tab: TabId) {
     let _ = std::fs::remove_file(paths.snapshot_file(tab));
+    let _ = std::fs::remove_file(paths.screen_file(tab));
+}
+
+/// A screen is one terminal's worth of cells: anything bigger is not one.
+const SCREEN_READ_CAP: u64 = 4 * 1024 * 1024;
+
+pub fn save_screen(paths: &Paths, tab: TabId, text: &str) -> anyhow::Result<()> {
+    atomic_write(&paths.screen_file(tab), text.as_bytes())
+}
+
+pub fn load_screen(paths: &Paths, tab: TabId) -> Option<String> {
+    let path = paths.screen_file(tab);
+    if std::fs::metadata(&path).ok()?.len() > SCREEN_READ_CAP {
+        return None;
+    }
+    std::fs::read_to_string(&path)
+        .ok()
+        .filter(|s| !s.is_empty())
 }
 
 #[cfg(test)]
@@ -285,7 +335,16 @@ mod tests {
                 zoom: Some(1.7),
                 work_area: Some([0.0, 0.0, 2880.0, 1716.0]),
                 settings_section: Some("keys".into()),
+                rail_hidden: true,
             },
+            windows: vec![WindowSave {
+                focus: crate::tabs::Focus {
+                    active: Some(tab),
+                    recent: vec![],
+                },
+                size: Some([900.0, 600.0]),
+                rail_hidden: true,
+            }],
         };
         save(&paths, &state).unwrap();
         let back = load(&paths).expect("load");
@@ -300,6 +359,11 @@ mod tests {
         assert_eq!(back.layout.zoom(), Some(1.7));
         // And the settings section last looked at.
         assert_eq!(back.layout.settings_section.as_deref(), Some("keys"));
+        // And the other windows, with what each showed.
+        assert!(back.layout.rail_hidden);
+        assert_eq!(back.windows.len(), 1);
+        assert_eq!(back.windows[0].focus.active, Some(tab));
+        assert_eq!(back.windows[0].size, Some([900.0, 600.0]));
         // The pre-window read sees the same thing without a full load.
         assert_eq!(load_layout(&paths), back.layout);
     }

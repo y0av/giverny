@@ -516,7 +516,11 @@ mod tests {
                 priority: FontPriority::Lowest,
             }],
         });
-        let _ = ctx.run_ui(Default::default(), |_| {});
+        // No renderer takes the frame's textures; egui asserts they are
+        // handed over or cleared.
+        ctx.run_ui(Default::default(), |_| {})
+            .textures_delta
+            .clear();
         let on_screen = |text: &str| {
             let text = egui_line(text, None).into_owned();
             let galley = ctx.fonts_mut(|f| {

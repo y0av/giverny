@@ -430,7 +430,7 @@ pub fn show(ui: &mut egui::Ui, title: &str, chrome: &Chrome, max: &mut Maximize)
     let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
 
     let rect = ui.max_rect();
-    let bar = ui.interact(rect, ui.id().with("caption"), Sense::click_and_drag());
+    let bar = ui.interact(rect, ui.scope_id().with("caption"), Sense::click_and_drag());
     let painter = ui.painter();
     painter.rect_filled(rect, 0.0, chrome.panel);
     painter.hline(
@@ -466,7 +466,7 @@ pub fn show(ui: &mut egui::Ui, title: &str, chrome: &Chrome, max: &mut Maximize)
             egui::pos2(x, rect.bottom()),
         );
         x -= BUTTON_W;
-        let resp = ui.interact(r, ui.id().with(kind as u8), Sense::click());
+        let resp = ui.interact(r, ui.scope_id().with(kind as u8), Sense::click());
         let (bg, glyph) = match (kind, resp.hovered(), resp.is_pointer_button_down_on()) {
             (Button::Close, true, _) => (Some(CLOSE_RED), Color32::WHITE),
             (_, true, true) => (Some(chrome.fg.gamma_multiply(0.14)), chrome.fg),
@@ -585,7 +585,7 @@ pub fn outline(ctx: &egui::Context, chrome: &Chrome, maximized: bool) {
     let px = 1.0 / ctx.pixels_per_point();
     let painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Foreground,
-        egui::Id::new("window-outline"),
+        egui::Id::unique("window-outline"),
     ));
     painter.rect_stroke(
         ctx.content_rect(),

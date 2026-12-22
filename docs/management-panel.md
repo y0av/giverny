@@ -2,7 +2,7 @@
 
 The management panel is a table under a tab's terminal listing that tab's Claude Code subagents, **Running** and **Done**, one row each. It needs no setup: every row comes from data Claude Code already writes. It is off by default; turn it on with `claude.management_panel` (Settings → Management panel).
 
-**The pane shows only when subagents are involved**: in a tab whose session has a real subagent, running or done this session. A tab with none shows nothing.
+**The pane shows only when subagents are involved**: in a tab whose session has a real subagent, running or done this session. A tab with none shows nothing. In a split, each terminal has its own pane under it, for its own session's agents; a parked tab has none until it resumes.
 
 **Settings → Management panel** holds the pane's switch and one switch per column, in the order the pane draws them (`[management_panel.columns]`: `stage`, `id`, `title`, `elapsed`, `now`, `tokens`, all on by default). A column switched off takes no width; the rest close up and TASK takes the room. Every one applies as it is changed. Which **Done** rows show has no row there but is honoured when set by hand in `config.toml` (`management_panel.done_rows`: `"all"` by default, `"hide"`, or `"last"` for the newest `management_panel.done_last` of them).
 

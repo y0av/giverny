@@ -35,9 +35,16 @@ impl Client {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x08000000);
         }
-        let mut child = cmd
-            .spawn()
-            .context("could not start Codex; check executable and PATH")?;
+        let mut child = cmd.spawn().with_context(|| {
+            if target.wsl_distro.is_none() && target.program().is_none() {
+                format!(
+                    "{} not found on PATH or in common install locations; set codex.executable in Settings",
+                    target.executable
+                )
+            } else {
+                "could not start Codex; check executable and PATH".into()
+            }
+        })?;
         let input = child.stdin.take().context("Codex stdin unavailable")?;
         let output = child.stdout.take().context("Codex stdout unavailable")?;
         let (tx, rx) = mpsc::sync_channel(16);

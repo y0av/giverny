@@ -44,6 +44,8 @@ pub struct RenderShared {
     pub opacity: f32,
     metrics: Option<(u32, CellMetrics)>,
     pub(crate) generation: u32,
+    /// Ctrl+hover image previews, decoded once for every tab.
+    pub(crate) previews: crate::preview::Previews,
 }
 
 impl RenderShared {
@@ -61,6 +63,7 @@ impl RenderShared {
             opacity: 1.0,
             metrics: None,
             generation: 0,
+            previews: crate::preview::Previews::default(),
         })
     }
 
@@ -150,6 +153,9 @@ pub struct TabView {
     pub search: Option<Search>,
     /// Click target under the pointer while Ctrl is held.
     hover_target: Option<(ClickTarget, u16, u16, u16)>,
+    /// The image path under that target and its preview ticket, asked for
+    /// once per hover.
+    preview: Option<(PathBuf, u64)>,
     /// Keyboard hints (`Ctrl+Shift+E`): every URL and path on screen, labelled.
     hints: Option<Hints>,
     /// Uploaded image textures, keyed by graphics id.
@@ -266,6 +272,7 @@ impl Default for TabView {
             blink_from: None,
             search: None,
             hover_target: None,
+            preview: None,
             hints: None,
             textures: std::collections::HashMap::new(),
             paste_chord: input::PasteChord::default(),
@@ -386,6 +393,7 @@ impl TabView {
         self.handle_search(ui, session, rect, ppp, metrics);
         self.handle_hints(ui, session, rect, ppp, metrics);
         self.handle_click_targets(ui, session, &response, rect, ppp, metrics);
+        self.request_preview(ui, shared, session);
         // Ctrl over a path or URL makes the pointer ours: we open what is
         // under it, so the click must not also reach the program. Claude Code
         // opens hyperlinks itself (`onHyperlinkClick` → `xdg-open`), and a
@@ -602,6 +610,14 @@ impl TabView {
                 Vec2::new((len as f32 * metrics.cell_w as f32) / ppp, 1.0),
             );
             painter.rect_filled(underline, 0.0, shared.theme.ansi[12]);
+            if let Some((path, ticket)) = &self.preview {
+                let anchor = Rect::from_min_size(
+                    Pos2::new(x, rect.min.y + (*line as f32 * metrics.cell_h as f32) / ppp),
+                    Vec2::new(underline.width(), metrics.cell_h as f32 / ppp),
+                );
+                shared.previews.poll(ui.ctx());
+                shared.previews.paint(ui, *ticket, path, anchor);
+            }
         }
 
         response
@@ -1291,6 +1307,23 @@ impl TabView {
             session.mark_dirty();
         } else {
             self.search = Some(search);
+        }
+    }
+
+    /// Ctrl over an image path: ask for its preview when the hover starts,
+    /// and again on the next one, so a file rewritten since is seen anew.
+    fn request_preview(&mut self, ui: &Ui, shared: &mut RenderShared, session: &TermSession) {
+        let Some(path) = self
+            .hover_target
+            .as_ref()
+            .and_then(|(target, ..)| crate::preview::image_path(target))
+        else {
+            self.preview = None;
+            return;
+        };
+        if self.preview.as_ref().is_none_or(|(p, _)| *p != path) {
+            let ticket = shared.previews.request(ui.ctx(), &path, session.child_pid);
+            self.preview = Some((path, ticket));
         }
     }
 

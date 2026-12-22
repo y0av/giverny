@@ -28,6 +28,8 @@ That offset is the whole point. An image is placed at the cursor, so `io_loop` a
 
 Placements are anchored to `history_size + cursor_line` so they scroll with their text, and are pruned when it leaves the scrollback. Beyond the scrollback cap that anchor drifts; it is exact for everything still in history.
 
+A program that only *prints* an image's path, which is what Claude does, sends no image. Ctrl over such a path previews it (`preview.rs`): a popup on the tooltip layer, never in the grid, because Claude redraws its rows and would overwrite anything placed there. One worker thread stats, decodes and shrinks the file to the pixels it will be drawn at, and a burst of hovers collapses to the newest, so the UI thread never touches the file. Each new hover asks again, so a file rewritten since shows its new pixels and an unchanged one comes from the cache. The path is resolved on this machine, so a tab whose foreground job is `ssh`, `mosh` or a container shell (the terminal's foreground process group, from the shell's `/proc/<pid>/stat`) gets a note instead of whichever local file shares the name.
+
 ### Dropped files
 
 Wayland has one drag-and-drop channel, `wl_data_device`, and Mutter keeps

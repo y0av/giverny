@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Image previews.** Hold Ctrl over a path to a PNG, JPEG, GIF or WebP
+  file, such as a screenshot Claude just saved, and the image shows beside
+  it with its size. A tab running ssh, mosh or a container shell shows no
+  preview, since the path is probably on the other machine.
+
 ## v1.9.0 — 2026-12-08
 
 - **Parked tabs free memory.** An idle Claude Code or Codex holds a few

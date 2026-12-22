@@ -72,6 +72,7 @@ Hook installation shows what it adds, keeps your existing hooks and writes a `.g
 | `Ctrl+Shift+P` | Tab palette |
 | `Ctrl+Shift+F` | Search scrollback |
 | `Ctrl+Shift+E` | Label paths and URLs on screen for quick open |
+| `Ctrl+hover` | Preview an image whose path is on screen |
 | `Ctrl+Tab` | Recently used tabs |
 | `F2` | Rename tab |
 | `Ctrl+,` | Settings |

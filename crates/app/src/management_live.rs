@@ -409,6 +409,11 @@ mod tests {
         let r = live.tracker(TAB).unwrap().get("a1").expect("found on disk");
         assert!(r.running());
         assert_eq!(r.description.as_deref(), Some("pics"));
+        // The tab parked: its pane goes, its rows wait for the resume.
+        live.session_ended(TAB);
+        assert!(live.shown(TAB).is_none());
+        live.session_started(TAB, Some("resume"), Some("s1"), None);
+        assert!(live.shown(TAB).is_some_and(|t| t.get("a1").is_some()));
         let _ = std::fs::remove_dir_all(&config);
     }
 

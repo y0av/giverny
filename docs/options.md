@@ -11,6 +11,7 @@ Everything in `~/.config/giverny/config.toml`, and everything in the settings sc
 | `font.size` | `13.0` | Point size of the terminal grid. |
 | `theme.name` | `"monet-dark"` | Colour theme for the grid and the chrome around it. One of: monet-dark, monet-light, ink, tokyo-night, gruvbox, nord, catppuccin, catppuccin-mauve, rouen, phosphor, abyss, synthwave, workbench, riso, red-rock. |
 | `window.opacity` | `1.0` | How solid the window's background is; below 1.0 the desktop shows through. Takes effect on restart. |
+| `window.blur` | `false` | Frosted glass: the desktop blurs what shows through a see-through window. |
 | `titles.strip_host_prefix` | `true` | Drop the `user@host:` your shell puts in front of every title. |
 | `titles.shorten_paths` | `false` | Abbreviate every directory but the last: ~/Dev/bobo becomes ~/D/bobo. |
 | `titles.strip_claude_glyph` | `true` | Drop the glyph Claude Code puts in front of its title (✳, ◐, a spinner). |
@@ -21,12 +22,13 @@ Everything in `~/.config/giverny/config.toml`, and everything in the settings sc
 | `behavior.history_also_shared` | `false` | With history per terminal, also append each command to the usual history (bash). |
 | `behavior.notifications` | `true` | Notify when an agent needs you, or Codex finishes in a background tab. |
 | `behavior.prefer_x11` | `false` | Run under X11/XWayland instead of Wayland. Takes effect on restart. |
-| `behavior.restore_claude` | `"auto"` | Re-run `claude --resume` in restored tabs. One of: auto, prompt, off. |
+| `behavior.resume` | `"click"` | When a parked Claude or Codex tab starts its conversation again. One of: click, focus, off. |
+| `behavior.park_after_minutes` | `0` | Park a Claude or Codex tab idle this long and out of sight; 0 never does. |
 | `behavior.windows_shell` | `"auto"` | Which shell a new tab opens on Windows. One of: auto, wsl, powershell, cmd. |
 | `behavior.restore_apps` | 26 programs | Full-screen programs a restored tab may start again by itself. |
 | `behavior.extra_profile_dirs` | `[]` | Account directories kept somewhere Giverny would not find on its own. Takes effect on restart. |
 | `codex.enabled` | `true` | Show detected Codex accounts and usage automatically. Turn off to disable integration. |
-| `codex.executable` | `"codex"` | Executable name on PATH, or an explicit path. |
+| `codex.executable` | `"codex"` | Executable name or explicit path. Searched on PATH and common install folders; a missing path falls back to that search. |
 | `codex.home` | `""` | Empty uses CODEX_HOME, then the default .codex directory. |
 | `codex.restore` | `"auto"` | Auto reconnects saved conversations on tab focus; prompt asks first; off skips restore. One of: auto, prompt, off. |
 | `codex.usage_refresh_minutes` | `10` | Minutes between Codex usage requests. Zero means manual refresh only. |

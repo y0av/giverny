@@ -54,6 +54,12 @@ fn visible(state: &SettingsState) -> Vec<&'static SettingDef> {
         .collect()
 }
 
+/// Narrower than this, the sections go above the rows and not beside them.
+const SIDE_BY_SIDE: f32 = 620.0;
+/// Narrower than this, a row's control goes under its label.
+const ROW_SIDE_BY_SIDE: f32 = 480.0;
+const LABEL_W: f32 = 230.0;
+
 /// Drawn in place of the terminal pane, so the rail stays put. The terminal
 /// keeps running behind it — this hides a view, it does not pause anything.
 pub fn settings_ui(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
@@ -93,19 +99,27 @@ pub fn settings_ui(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
             ui.separator();
             ui.add_space(6.0);
 
-            let footer_h = 22.0;
+            let footer_h = 30.0;
             let body_h = (ui.available_height() - footer_h).max(80.0);
-            ui.horizontal_top(|ui| {
+            let wide = ui.available_width() >= SIDE_BY_SIDE;
+            let layout = if wide {
+                egui::Layout::left_to_right(egui::Align::Min)
+            } else {
+                egui::Layout::top_down(egui::Align::Min)
+            };
+            let size = egui::vec2(ui.available_width(), body_h);
+            ui.allocate_ui_with_layout(size, layout, |ui| {
                 ui.set_height(body_h);
-                sections(ui, &mut state, &cfg, c);
-                ui.add_space(10.0);
+                sections(ui, &mut state, &cfg, c, wide);
+                let gap = if wide { 10.0 } else { 4.0 };
+                ui.add_space(gap);
                 ui.separator();
-                ui.add_space(10.0);
+                ui.add_space(gap);
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        // The scroll area sits inside a horizontal layout, so
-                        // without this its rows would run left-to-right.
+                        // The scroll area can sit inside a horizontal layout,
+                        // where its rows would run left-to-right.
                         ui.vertical(|ui| {
                             body(
                                 app,
@@ -147,7 +161,8 @@ fn header(ui: &mut egui::Ui, state: &mut SettingsState, close: &mut bool, c: Chr
         let search = ui.add(
             egui::TextEdit::singleline(&mut state.search)
                 .hint_text("search")
-                .desired_width(260.0)
+                // Room for the close button beside it.
+                .desired_width((ui.available_width() - 80.0).clamp(60.0, 260.0))
                 .font(FontId::monospace(12.0)),
         );
         if state.search_focus {
@@ -170,20 +185,30 @@ fn sections(
     state: &mut SettingsState,
     cfg: &giverny_core::config::Config,
     c: Chrome,
+    column: bool,
 ) {
-    ui.vertical(|ui| {
-        ui.set_width(120.0);
+    let mut list = |ui: &mut egui::Ui| {
         for section in Section::ALL {
             // A dot marks a section holding something you changed.
             let touched = settings::in_section(*section).any(|d| !settings::is_default(cfg, d));
             let selected = state.section == *section && state.search.is_empty();
-            let label = format!("{:<13}{}", section.title(), if touched { "•" } else { " " });
+            let dot = if touched { "•" } else { " " };
+            // In a column the dots line up; in a row they follow the name.
+            let label = if column {
+                format!("{:<13}{dot}", section.title())
+            } else {
+                format!("{}{dot}", section.title())
+            };
             if ui
                 .selectable_label(
                     selected,
                     RichText::new(label)
                         .font(FontId::monospace(12.0))
-                        .color(if selected { c.accent } else { Color32::GRAY }),
+                        .color(if selected {
+                            c.on_selection()
+                        } else {
+                            Color32::GRAY
+                        }),
                 )
                 .clicked()
             {
@@ -191,7 +216,18 @@ fn sections(
                 state.search.clear();
             }
         }
-    });
+    };
+    if column {
+        ui.vertical(|ui| {
+            ui.set_width(120.0);
+            list(ui);
+        });
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            list(ui);
+        });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -257,7 +293,7 @@ fn body(
                 )
                 .wrap(),
             );
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("install / repair hooks").clicked() {
                     actions.push(Action::CodexHooks(target.clone(), true));
                 }
@@ -296,21 +332,23 @@ fn row(
     };
     let modified = value != def.default_value();
 
-    ui.horizontal(|ui| {
+    let name = |ui: &mut egui::Ui| {
+        ui.label(RichText::new(def.label).font(FontId::monospace(12.5)));
+        // The key, so the screen teaches the file.
+        ui.label(
+            RichText::new(def.key)
+                .font(FontId::monospace(10.0))
+                .color(c.dim),
+        );
+    };
+    let mut control = |ui: &mut egui::Ui| {
         ui.vertical(|ui| {
-            ui.set_width(230.0);
-            ui.label(RichText::new(def.label).font(FontId::monospace(12.5)));
-            // The key, so the screen teaches the file.
-            ui.label(
-                RichText::new(def.key)
-                    .font(FontId::monospace(10.0))
-                    .color(c.dim),
-            );
-        });
-
-        ui.vertical(|ui| {
+            // Wrap here, at the edge of what is on screen.
+            ui.set_max_width(ui.available_width());
             widget(ui, state, def, &value, suggestions, actions, c);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                // Lines as tall as their text, not as a button.
+                ui.spacing_mut().interact_size.y = 0.0;
                 ui.label(
                     RichText::new(def.doc)
                         .font(FontId::monospace(10.0))
@@ -342,7 +380,19 @@ fn row(
                 }
             });
         });
-    });
+    };
+    if ui.available_width() >= ROW_SIDE_BY_SIDE {
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(LABEL_W);
+                name(ui);
+            });
+            control(ui);
+        });
+    } else {
+        name(ui);
+        control(ui);
+    }
 }
 
 fn widget(
@@ -382,7 +432,11 @@ fn widget(
                             selected,
                             RichText::new(*opt)
                                 .font(FontId::monospace(12.0))
-                                .color(if selected { c.accent } else { Color32::GRAY }),
+                                .color(if selected {
+                                    c.on_selection()
+                                } else {
+                                    Color32::GRAY
+                                }),
                         )
                         .clicked()
                         && !selected
@@ -435,7 +489,7 @@ fn widget(
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut buf)
                     .hint_text(*placeholder)
-                    .desired_width(220.0)
+                    .desired_width(ui.available_width().min(220.0))
                     .font(FontId::monospace(12.0)),
             );
             if resp.changed() {
@@ -468,7 +522,7 @@ fn list_widget(
     let add_key = format!("{}::add", def.key);
 
     ui.vertical(|ui| {
-        ui.set_width(300.0);
+        ui.set_width(ui.available_width().min(300.0));
         // Say how many there are: the list scrolls, and a clipped 26-entry
         // list otherwise looks like a 4-entry one.
         if !items.is_empty() {
@@ -494,7 +548,12 @@ fn list_widget(
                                 items.iter().filter(|i| *i != item).cloned().collect();
                             actions.push(Action::SetSetting(def.key.into(), Value::List(rest)));
                         }
-                        ui.label(RichText::new(item).font(FontId::monospace(12.0)));
+                        // Cut with an ellipsis, and whole on hover: these can
+                        // be long paths.
+                        ui.add(
+                            egui::Label::new(RichText::new(item).font(FontId::monospace(12.0)))
+                                .truncate(),
+                        );
                     });
                 }
                 if items.is_empty() {
@@ -515,7 +574,7 @@ fn list_widget(
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut buf)
                     .hint_text("add…")
-                    .desired_width(160.0)
+                    .desired_width((ui.available_width() - 40.0).min(160.0))
                     .font(FontId::monospace(12.0)),
             );
             if resp.changed() {
@@ -596,7 +655,7 @@ fn keys_section(ui: &mut egui::Ui, c: Chrome) {
 
 fn about_section(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>, c: Chrome) {
     let line = |ui: &mut egui::Ui, k: &str, v: String| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(format!("{k:<10}"))
                     .font(FontId::monospace(11.5))
@@ -615,7 +674,7 @@ fn about_section(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>, c: Chr
     );
     line(ui, "state", app.paths.state_file().display().to_string());
     let link = |ui: &mut egui::Ui, label: &str, url: &str, hint: &str| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(format!("{label:<10}"))
                     .font(FontId::monospace(11.5))
@@ -712,6 +771,55 @@ mod tests {
                 Theme::monet_dark().bg,
                 "{name} is offered but not implemented"
             );
+        }
+    }
+
+    /// Every row, and the key list, at the widths a small window leaves them:
+    /// no text runs past the right edge.
+    #[test]
+    fn nothing_is_cut_in_a_narrow_window() {
+        use crate::test_frame::RunFrame;
+        let c = Chrome::from_theme(&Theme::monet_dark());
+        let mut cfg = giverny_core::config::Config::default();
+        // Changed rows carry a badge and a reset button too.
+        cfg.font.size = 20.0;
+        cfg.theme.name = "nord".into();
+        cfg.behavior.extra_profile_dirs = vec!["/a/rather/long/path/to/some/account/dir".into()];
+        let suggestions = vec!["a-program".to_string(), "another".to_string()];
+        for width in [200.0_f32, 300.0, 356.0, 479.0, 481.0, 700.0] {
+            let ctx = egui::Context::default();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 9000.0));
+            let input = || egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut state = SettingsState::default();
+            let mut actions = Vec::new();
+            let mut draw = |ui: &mut egui::Ui| {
+                for def in settings::SETTINGS {
+                    row(ui, &mut state, &cfg, def, &suggestions, &mut actions, c);
+                }
+                keys_section(ui, c);
+            };
+            // The first frame measures, the second is what is seen.
+            ctx.run_frame(input(), &mut draw);
+            let out = ctx.run_frame(input(), &mut draw);
+            let mut seen = 0;
+            for clipped in &out.shapes {
+                if let egui::Shape::Text(t) = &clipped.shape
+                    && !t.galley.text().is_empty()
+                {
+                    let r = t.visual_bounding_rect();
+                    seen += 1;
+                    assert!(
+                        r.max.x <= width + 1.0,
+                        "{width}: {:?} ends at {}",
+                        t.galley.text(),
+                        r.max.x
+                    );
+                }
+            }
+            assert!(seen > settings::SETTINGS.len(), "{width}: rows were drawn");
         }
     }
 

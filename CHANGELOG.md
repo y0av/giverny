@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **New theme: infrared-two.** A crimson terminal beside a petrol-blue
+  rail, with rounded rows and a pink selected tab. Claude Code's diffs show
+  in turquoise and red. `theme.texture = false` turns its background
+  gradient off.
+- **Themes can do more than colours.** A theme can now give the rail its own
+  colours, recolour Claude Code's diffs, draw a gradient or pattern behind
+  the text, and change corners and how the selected tab is marked. The
+  existing themes keep their look.
+- **Settings fit a small window.** Long descriptions wrap instead of being
+  cut, and in a narrow window the sections move to the top and each control
+  goes under its label. The selected option is easier to read.
 - **Image previews.** Hold Ctrl over a path to a PNG, JPEG, GIF or WebP
   file, such as a screenshot Claude just saved, and the image shows beside
   it with its size. A tab running ssh, mosh or a container shell shows no

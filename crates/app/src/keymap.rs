@@ -207,14 +207,20 @@ pub fn table_ui(ui: &mut egui::Ui, filter: &str, c: Chrome) {
                 .color(c.accent),
         );
         for b in rows {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{:<24}", b.chord)).font(FontId::monospace(11.5)));
-                ui.label(
-                    RichText::new(b.action)
-                        .font(FontId::monospace(11.5))
-                        .color(c.dim),
-                );
-            });
+            let chord = RichText::new(format!("{:<24}", b.chord)).font(FontId::monospace(11.5));
+            let action = RichText::new(b.action)
+                .font(FontId::monospace(11.5))
+                .color(c.dim);
+            if ui.available_width() >= 380.0 {
+                ui.horizontal_top(|ui| {
+                    ui.label(chord);
+                    // Its own column, so a long one wraps under itself.
+                    ui.vertical(|ui| ui.label(action));
+                });
+            } else {
+                ui.label(chord);
+                ui.indent(b.chord, |ui| ui.label(action));
+            }
         }
     }
     if !any {
@@ -256,7 +262,8 @@ pub fn overlay_ui(app: &mut App, ctx: &egui::Context) -> Vec<Action> {
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            ui.set_width(520.0);
+            let screen = ctx.content_rect();
+            ui.set_width((screen.width() - 40.0).min(520.0));
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("keys")
@@ -276,7 +283,7 @@ pub fn overlay_ui(app: &mut App, ctx: &egui::Context) -> Vec<Action> {
             });
             ui.separator();
             egui::ScrollArea::vertical()
-                .max_height(420.0)
+                .max_height((screen.height() - 120.0).clamp(80.0, 420.0))
                 .show(ui, |ui| table_ui(ui, &state.filter, c));
             ui.separator();
             ui.horizontal(|ui| {

@@ -330,7 +330,7 @@ impl Theme {
                 bands: Some(Bands {
                     added: hex(0x0d5558),
                     removed: hex(0x8c1a34),
-                    added_word: hex(0x14787a),
+                    added_word: hex(0x116c6e),
                     removed_word: hex(0xb8264a),
                     prompt: hex(0x56273e),
                 }),

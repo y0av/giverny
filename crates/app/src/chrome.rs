@@ -107,6 +107,25 @@ impl Chrome {
         }
     }
 
+    /// Text on a button filled with the accent: the panel or the text
+    /// colour, whichever stands out more against it, or black or white
+    /// where neither stands out enough (a mid-tone accent).
+    pub fn on_accent(&self) -> Color32 {
+        let best = |a: Color32, b: Color32| {
+            if contrast(a, self.accent) >= contrast(b, self.accent) {
+                a
+            } else {
+                b
+            }
+        };
+        let theirs = best(self.panel, self.fg);
+        if contrast(theirs, self.accent) >= 4.5 {
+            theirs
+        } else {
+            best(Color32::BLACK, Color32::WHITE)
+        }
+    }
+
     /// The colour a category with this index wears.
     pub fn category(&self, index: usize) -> Color32 {
         self.cats[index % self.cats.len()]
@@ -116,7 +135,15 @@ impl Chrome {
     /// `opacity` is the window's: below 1.0 the panels let the desktop
     /// through, and nothing else does.
     pub fn apply(&self, ctx: &egui::Context, theme: &Theme, opacity: f32) {
-        ctx.set_visuals(self.visuals(theme, opacity));
+        // egui keeps a style for a dark system and one for a light system,
+        // and `set_visuals` writes only the one in use. On macOS the
+        // system's appearance arrives after the first frame, so a Mac in
+        // light mode switched to egui's untouched light style: a white rail
+        // under this theme's light text. Both get ours, so the chrome
+        // follows Giverny's theme and never the system's.
+        let v = self.visuals(theme, opacity);
+        ctx.set_visuals_of(egui::Theme::Dark, v.clone());
+        ctx.set_visuals_of(egui::Theme::Light, v);
         // egui's floating scrollbars are drawn *over* the last ~10px of the
         // content, so as soon as the rail has enough tabs to scroll, the "+"
         // and close buttons at the right edge end up underneath the bar.
@@ -169,6 +196,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_system_appearance_does_not_change_the_chrome() {
+        for theme in [Theme::monet_dark(), Theme::by_name("monet-light")] {
+            let chrome = Chrome::from_theme(&theme);
+            let ctx = egui::Context::default();
+            chrome.apply(&ctx, &theme, 1.0);
+            for system in [egui::Theme::Light, egui::Theme::Dark] {
+                ctx.set_theme(system);
+                let v = &ctx.global_style().visuals;
+                assert_eq!(v.panel_fill, chrome.panel, "{system:?} system");
+                assert_eq!(v.widgets.noninteractive.fg_stroke.color, chrome.fg);
+            }
+        }
+    }
+
+    #[test]
     fn chrome_follows_the_theme_rather_than_one_palette() {
         let monet = Chrome::from_theme(&Theme::monet_dark());
         let gruvbox = Chrome::from_theme(&Theme::gruvbox());
@@ -204,6 +246,10 @@ mod tests {
             assert!(contrast(c.dim, c.panel) >= 3.0, "{name}: hints on the rail");
             assert!(contrast(c.dim, c.fg) >= 1.5, "{name}: hints look like text");
             assert_ne!(c.accent, c.amber, "{name}: selection looks like attention");
+            assert!(
+                contrast(c.on_accent(), c.accent) >= 4.5,
+                "{name}: a filled button's label"
+            );
         }
     }
 

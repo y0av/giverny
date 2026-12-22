@@ -1319,6 +1319,8 @@ pub struct App {
     pub update_stalled: bool,
     /// Theme-derived colours for Giverny's own chrome.
     pub chrome: chrome::Chrome,
+    /// The same for the rail, which a theme may colour on its own.
+    pub rail_chrome: chrome::Chrome,
     pub settings: Option<settings_ui::SettingsState>,
     pub keys_overlay: Option<keymap::KeysOverlay>,
     capture: Option<capture::Capture>,
@@ -1650,6 +1652,8 @@ impl App {
         shared.opacity = opacity_for(see_through, &cfg);
         let chrome = chrome::Chrome::from_theme(&theme_for(&cfg.theme.name));
         chrome.apply(&cc.egui_ctx, &theme_for(&cfg.theme.name), shared.opacity);
+        let rail_chrome = chrome::Chrome::rail(&shared.theme);
+        shared.texture = cfg.theme.texture;
 
         let mut cfg_mtime = config_mtime(&paths);
         let restored = state::load(&paths);
@@ -1864,6 +1868,7 @@ impl App {
             update_installed: false,
             update_stalled: false,
             chrome,
+            rail_chrome,
             settings: None,
             keys_overlay: None,
             capture: capture::Capture::from_env(),
@@ -3322,6 +3327,7 @@ impl App {
         // The chrome is themed too, so the rail does not stay Monet-blue
         // around a Gruvbox grid.
         self.chrome = chrome::Chrome::from_theme(&theme);
+        self.rail_chrome = chrome::Chrome::rail(&theme);
         self.chrome.apply(ctx, &theme, self.shared.opacity);
     }
 
@@ -3330,6 +3336,7 @@ impl App {
         if cfg.theme.name != self.cfg.theme.name {
             self.adopt_theme(ctx, theme_for(&cfg.theme.name));
         }
+        self.shared.texture = cfg.theme.texture;
         if cfg.font.size != self.cfg.font.size {
             self.shared.set_font_size(cfg.font.size);
         }
@@ -4759,7 +4766,11 @@ impl App {
                 });
         }
 
+        let opacity = self.shared.opacity;
         if !self.rail_hidden {
+            let rail_frame = egui::Frame::side_top_panel(ui.style()).fill(
+                giverny_term::render::opacity::see_through(self.rail_chrome.panel, opacity),
+            );
             egui::Panel::left(self.panel_id("rail"))
                 .resizable(true)
                 .default_size(
@@ -4768,7 +4779,16 @@ impl App {
                         .unwrap_or(240.0),
                 )
                 .size_range(RAIL_MIN..=RAIL_MAX)
+                .frame(rail_frame)
                 .show(ui, |ui| {
+                    *ui.visuals_mut() = self.rail_chrome.visuals(&self.shared.theme, opacity);
+                    if self.shared.texture
+                        && let Some(rail) = &self.shared.theme.look.rail
+                    {
+                        let all = ui.max_rect() + rail_frame.inner_margin;
+                        let painter = ui.painter().with_clip_rect(all);
+                        painter.extend(rail.texture.shapes(all, all, opacity));
+                    }
                     actions.extend(rail::show(self, ui));
                 });
         }
@@ -4783,9 +4803,13 @@ impl App {
         // A see-through window paints the area around the grid itself, so
         // that no pixel has two translucent layers on it: the panel's fill
         // under the grid's would show the desktop through both at once.
-        let opacity = self.shared.opacity;
+        // A theme's texture is painted there the same way, in one piece with
+        // the grid's.
+        let textured = self.shared.texture && !self.shared.theme.look.texture.is_none();
+        self.shared.ground = textured.then(|| ui.available_rect_before_wrap());
+        let own_backdrop = opacity < 1.0 || textured;
         let mut central = egui::CentralPanel::default();
-        if opacity < 1.0 {
+        if own_backdrop {
             central =
                 central.frame(egui::Frame::central_panel(ui.style()).fill(Color32::TRANSPARENT));
         }
@@ -4793,7 +4817,7 @@ impl App {
         let mut grid_rects: Vec<egui::Rect> = Vec::new();
         let mut solid = false;
         let panel = central.show(ui, |ui| {
-            if opacity < 1.0 {
+            if own_backdrop {
                 backdrop = Some((ui.painter().add(egui::Shape::Noop), ui.painter().clone()));
             }
             // Settings take the terminal's place, so the rail stays visible
@@ -4908,11 +4932,17 @@ impl App {
             let shape = if solid {
                 egui::Shape::rect_filled(outer, 0.0, self.chrome.panel)
             } else {
-                let fill = giverny_term::render::opacity::see_through(self.chrome.panel, opacity);
+                let fill =
+                    giverny_term::render::opacity::see_through(self.chrome.surround, opacity);
+                let margins = around(outer, &grid_rects);
                 egui::Shape::Vec(
-                    around(outer, &grid_rects)
+                    margins
                         .into_iter()
-                        .map(|r| egui::Shape::rect_filled(r, 0.0, fill))
+                        .flat_map(|r| {
+                            let mut shapes = vec![egui::Shape::rect_filled(r, 0.0, fill)];
+                            shapes.extend(self.shared.texture_over(r));
+                            shapes
+                        })
                         .collect(),
                 )
             };

@@ -77,7 +77,7 @@ impl Snapshot {
             }
 
             let mut fg = theme.resolve(cell.fg, content.colors);
-            let mut bg = theme.resolve(cell.bg, content.colors);
+            let mut bg = theme.resolve_bg(cell.bg, content.colors);
             if cell.flags.contains(Flags::INVERSE) {
                 std::mem::swap(&mut fg, &mut bg);
             }

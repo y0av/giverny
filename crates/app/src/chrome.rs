@@ -7,6 +7,7 @@
 //! yellow and cyan are, and using them is what makes the chrome belong to it.
 
 use eframe::egui::{self, Color32};
+use giverny_term::render::look::{Form, Selected};
 use giverny_term::render::opacity::see_through;
 use giverny_term::render::theme::Theme;
 
@@ -30,6 +31,12 @@ pub struct Chrome {
     /// were picked: wisteria, teal, sunlight, poppy, pond, garden, rose,
     /// water. A fixed palette painted every theme's rail in Monet pastels.
     pub cats: [Color32; 8],
+    /// Around the terminal's grid. The panel's colour, unless the theme
+    /// gives the rail one of its own: then the terminal runs to the edges.
+    pub surround: Color32,
+    /// Sunk into the panel, where the theme says how.
+    pub well: Option<Color32>,
+    pub form: Form,
 }
 
 /// WCAG contrast ratio between two colours: 1.0 for identical, 21.0 for
@@ -59,6 +66,16 @@ pub(crate) fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
 }
 
+/// Secondary text: `fg` most of the way it can go toward `bg` and still be
+/// read on `panel`.
+fn dim_on(fg: Color32, bg: Color32, panel: Color32) -> Color32 {
+    [0.45, 0.40, 0.35, 0.30, 0.25]
+        .into_iter()
+        .map(|t| mix(fg, bg, t))
+        .find(|d| contrast(*d, panel) >= 3.0)
+        .unwrap_or(fg)
+}
+
 impl Chrome {
     pub fn from_theme(theme: &Theme) -> Self {
         // Bright variants read better as UI accents on either polarity.
@@ -78,11 +95,7 @@ impl Chrome {
         // nearer the text where that would leave it too faint on the rail —
         // a background that is itself a colour (Workbench's blue) or a light
         // one pulls a fixed mix below what can be read.
-        let dim = [0.45, 0.40, 0.35, 0.30, 0.25]
-            .into_iter()
-            .map(|t| mix(theme.fg, theme.bg, t))
-            .find(|d| contrast(*d, panel) >= 3.0)
-            .unwrap_or(theme.fg);
+        let dim = dim_on(theme.fg, theme.bg, panel);
         Chrome {
             panel,
             fg: theme.fg,
@@ -104,7 +117,45 @@ impl Chrome {
                     a[14],
                 ]
             },
+            surround: if theme.look.rail.is_some() {
+                theme.bg
+            } else {
+                panel
+            },
+            well: None,
+            form: theme.look.form,
         }
+        .with_cats(theme)
+    }
+
+    fn with_cats(mut self, theme: &Theme) -> Self {
+        if let Some(cats) = theme.look.rail.as_ref().and_then(|r| r.cats) {
+            self.cats = cats;
+        }
+        self
+    }
+
+    /// The rail's own: the rest of the chrome's, unless the theme colours the
+    /// rail apart from it.
+    pub fn rail(theme: &Theme) -> Self {
+        let base = Self::from_theme(theme);
+        let Some(rail) = &theme.look.rail else {
+            return base;
+        };
+        Chrome {
+            panel: rail.bg,
+            fg: rail.fg,
+            dim: dim_on(rail.fg, rail.bg, rail.bg),
+            accent: rail.accent,
+            well: Some(rail.well),
+            ..base
+        }
+    }
+
+    /// The corner radius of something `height` tall that is `own` round by
+    /// itself.
+    pub fn corner(&self, own: f32, height: f32) -> f32 {
+        self.form.round.map_or(own, |r| r.min(height / 2.0))
     }
 
     /// Text on a button filled with the accent: the panel or the text
@@ -123,6 +174,50 @@ impl Chrome {
             theirs
         } else {
             best(Color32::BLACK, Color32::WHITE)
+        }
+    }
+
+    /// The fill egui puts behind a selected option.
+    fn selection(&self) -> Color32 {
+        mix(self.panel, self.accent, 0.55)
+    }
+
+    /// Text on that fill, which the accent itself is too close to.
+    pub fn on_selection(&self) -> Color32 {
+        let fill = self.selection();
+        [self.fg, self.panel, Color32::BLACK, Color32::WHITE]
+            .into_iter()
+            .find(|c| contrast(*c, fill) >= 4.5)
+            .unwrap_or(self.fg)
+    }
+
+    /// What the selected tab is written in, where it is not simply the rail's
+    /// text on a tint: its mark, its title, its second line.
+    pub fn selected_ink(&self) -> Option<(Color32, Color32, Color32)> {
+        match self.form.selected {
+            Selected::Bar => None,
+            Selected::Fill { fill, text } | Selected::Outline { fill, text, .. } => {
+                Some((text, text, mix(text, fill, 0.2)))
+            }
+        }
+    }
+
+    /// Mark a row as the selected one; `own` is its category's colour.
+    pub fn paint_selected(&self, p: &egui::Painter, row: egui::Rect, own: Color32) {
+        let round = self.corner(4.0, row.height());
+        match self.form.selected {
+            Selected::Bar => {
+                p.rect_filled(row, round, own.gamma_multiply(0.16));
+                let bar = egui::Rect::from_min_size(row.min, egui::vec2(3.0, row.height()));
+                p.rect_filled(bar, 2.0, own);
+            }
+            Selected::Fill { fill, .. } => {
+                p.rect_filled(row, round, fill);
+            }
+            Selected::Outline { fill, edge, .. } => {
+                let stroke = egui::Stroke::new(self.form.line, edge);
+                p.rect(row, round, fill, stroke, egui::StrokeKind::Inside);
+            }
         }
     }
 
@@ -154,7 +249,7 @@ impl Chrome {
         });
     }
 
-    fn visuals(&self, theme: &Theme, opacity: f32) -> egui::Visuals {
+    pub fn visuals(&self, theme: &Theme, opacity: f32) -> egui::Visuals {
         let mut v = if theme.is_light() {
             egui::Visuals::light()
         } else {
@@ -163,12 +258,12 @@ impl Chrome {
         // The rail and the space around the grid. Each is lifted from the
         // terminal by the same tint it always was, and over the same desktop
         // the difference between them survives the alpha.
-        v.panel_fill = see_through(self.panel, opacity);
+        v.panel_fill = see_through(self.surround, opacity);
         // Menus, popups and the palette float over the terminal and stay
         // solid: they are read against whatever is under them.
         v.window_fill = self.panel;
         v.faint_bg_color = mix(self.panel, self.fg, 0.05);
-        v.extreme_bg_color = theme.bg;
+        v.extreme_bg_color = self.well.unwrap_or(theme.bg);
         // Per-widget strokes rather than `override_text_color`, which is a
         // blunt instrument: it also overrides the hyperlink colour, so links
         // come out looking like plain text.
@@ -178,7 +273,7 @@ impl Chrome {
         v.widgets.active.fg_stroke.color = self.fg;
         v.widgets.open.fg_stroke.color = self.fg;
         v.hyperlink_color = self.accent;
-        v.selection.bg_fill = mix(self.panel, self.accent, 0.55);
+        v.selection.bg_fill = self.selection();
         v.selection.stroke.color = theme.bg;
         v.widgets.noninteractive.bg_fill = self.panel;
         v.widgets.inactive.bg_fill = mix(self.panel, self.fg, 0.10);
@@ -187,6 +282,21 @@ impl Chrome {
         v.widgets.hovered.weak_bg_fill = mix(self.panel, self.fg, 0.14);
         v.widgets.active.bg_fill = mix(self.panel, self.accent, 0.35);
         v.widgets.active.weak_bg_fill = mix(self.panel, self.accent, 0.28);
+        if let Some(round) = self.form.round {
+            let w = &mut v.widgets;
+            for state in [
+                &mut w.noninteractive,
+                &mut w.inactive,
+                &mut w.hovered,
+                &mut w.active,
+                &mut w.open,
+            ] {
+                state.corner_radius = egui::CornerRadius::same(round as u8);
+            }
+            // Menus and windows hold text to their corners.
+            v.menu_corner_radius = egui::CornerRadius::same(round.min(12.0) as u8);
+            v.window_corner_radius = v.menu_corner_radius;
+        }
         v
     }
 }
@@ -250,7 +360,88 @@ mod tests {
                 contrast(c.on_accent(), c.accent) >= 4.5,
                 "{name}: a filled button's label"
             );
+            assert!(
+                contrast(c.on_selection(), c.selection()) >= 4.5,
+                "{name}: a selected option"
+            );
         }
+    }
+
+    /// The rail, the tab selected on it, and the terminal under its texture
+    /// and its diffs: text on each can be read, in every theme.
+    #[test]
+    fn every_look_is_readable() {
+        for name in Theme::NAMES {
+            let theme = Theme::by_name(name);
+            let c = Chrome::rail(&theme);
+            // Workbench's lifted blue is a shade under 7.
+            assert!(contrast(c.fg, c.panel) >= 6.0, "{name}: text on the rail");
+            assert!(contrast(c.dim, c.panel) >= 3.0, "{name}: hints on the rail");
+            assert_ne!(c.accent, c.amber, "{name}: live looks like attention");
+            if theme.look.rail.is_some() {
+                for cat in c.cats {
+                    assert!(contrast(cat, c.panel) >= 3.0, "{name}: category {cat:?}");
+                }
+            }
+            if let Some((_, text, dim)) = c.selected_ink() {
+                let fill = match c.form.selected {
+                    Selected::Fill { fill, .. } | Selected::Outline { fill, .. } => fill,
+                    Selected::Bar => unreachable!(),
+                };
+                assert!(contrast(text, fill) >= 4.5, "{name}: the selected tab");
+                assert!(contrast(dim, fill) >= 3.0, "{name}: its second line");
+            }
+            for tint in theme.look.texture.colours() {
+                let ground = theme.bg.blend(tint);
+                assert!(
+                    contrast(theme.fg, ground) >= 7.0,
+                    "{name}: text over {tint:?}"
+                );
+            }
+            if let Some(rail) = &theme.look.rail {
+                for tint in rail.texture.colours() {
+                    let ground = rail.bg.blend(tint);
+                    assert!(
+                        contrast(c.dim, ground) >= 3.0,
+                        "{name}: hints over {tint:?}"
+                    );
+                }
+            }
+            if let Some(b) = theme.look.bands {
+                // The text Claude Code sends with each, its own and not the
+                // theme's: plain code, then the +/- signs and syntax colours.
+                let rgb = Color32::from_rgb;
+                for band in [b.added, b.removed, b.added_word, b.removed_word, b.prompt] {
+                    let code = rgb(248, 248, 242);
+                    assert!(contrast(code, band) >= 4.5, "{name}: code on {band:?}");
+                }
+                for (ink, band) in [
+                    (rgb(120, 225, 120), b.added),
+                    (rgb(230, 219, 116), b.added),
+                    (rgb(166, 226, 46), b.added),
+                    (rgb(200, 150, 255), b.added),
+                    (rgb(225, 115, 115), b.removed),
+                    (rgb(153, 153, 153), b.prompt),
+                ] {
+                    let ratio = contrast(ink, band);
+                    assert!(ratio >= 2.5, "{name}: {ink:?} on {band:?} is {ratio}");
+                }
+                // And the two are told apart from the ground and each other.
+                assert_ne!(b.added, b.removed);
+            }
+        }
+    }
+
+    /// A theme that says nothing about its look gets the rail it always had.
+    #[test]
+    fn a_plain_theme_has_one_chrome() {
+        let theme = Theme::monet_dark();
+        let (c, r) = (Chrome::from_theme(&theme), Chrome::rail(&theme));
+        assert_eq!((c.panel, c.fg, c.dim), (r.panel, r.fg, r.dim));
+        assert_eq!((c.accent, c.cats), (r.accent, r.cats));
+        assert_eq!(c.surround, c.panel);
+        assert_eq!(c.corner(4.0, 40.0), 4.0);
+        assert!(c.selected_ink().is_none());
     }
 
     /// A solid window gets the panels it always had.
@@ -260,7 +451,7 @@ mod tests {
             let theme = Theme::by_name(name);
             let c = Chrome::from_theme(&theme);
             let v = c.visuals(&theme, 1.0);
-            assert_eq!(v.panel_fill, c.panel, "{name}");
+            assert_eq!(v.panel_fill, c.surround, "{name}");
             assert_eq!(v.window_fill, c.panel, "{name}");
             assert_eq!(v.extreme_bg_color, theme.bg, "{name}");
         }
@@ -277,7 +468,11 @@ mod tests {
             let mut clear = c.visuals(&theme, 0.92);
             assert_eq!(clear.panel_fill.a(), 235, "{name}");
             let [r, g, b, _] = clear.panel_fill.to_srgba_unmultiplied();
-            for (got, want) in [(r, c.panel.r()), (g, c.panel.g()), (b, c.panel.b())] {
+            for (got, want) in [
+                (r, c.surround.r()),
+                (g, c.surround.g()),
+                (b, c.surround.b()),
+            ] {
                 assert!(got.abs_diff(want) <= 1, "{name}: panel hue moved");
             }
             clear.panel_fill = solid.panel_fill;
@@ -294,7 +489,7 @@ mod tests {
     fn the_rail_still_reads_as_its_own_surface() {
         for name in Theme::NAMES {
             let theme = Theme::by_name(name);
-            let c = Chrome::from_theme(&theme);
+            let c = Chrome::rail(&theme);
             let rail = see_through(c.panel, 0.92);
             let grid = see_through(theme.bg, 0.92);
             let step = |x: Color32, y: Color32| {

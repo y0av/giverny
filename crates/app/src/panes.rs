@@ -153,7 +153,7 @@ pub fn header(
     }
 
     let dot = Pos2::new(rect.min.x + 12.0, rect.center().y - 1.0);
-    crate::rail::pane_mark(app, ui, &p, rect, dot, tab);
+    crate::rail::pane_mark(app, ui, &p, rect, dot, tab, &c);
 
     let mut title = t.display_title(&app.cfg.titles);
     if zoomed {

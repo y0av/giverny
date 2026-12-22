@@ -7,6 +7,8 @@ use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor, Rgb};
 use egui::Color32;
 
+use super::look::{Bands, Form, Look, Rail, Selected, Texture, Wash};
+
 #[derive(Debug, Clone)]
 pub struct Theme {
     pub bg: Color32,
@@ -24,6 +26,8 @@ pub struct Theme {
     /// speaks the theme's one colour; this is for what bypasses it — 24-bit
     /// colour and the 256-colour cube, Claude Code's diffs among them.
     pub mono: Option<Color32>,
+    /// What it changes besides colour; most themes change nothing.
+    pub look: Look,
 }
 
 impl Theme {
@@ -57,6 +61,7 @@ impl Theme {
             ],
             accent: None,
             mono: None,
+            look: Look::default(),
         }
     }
 
@@ -90,6 +95,7 @@ impl Theme {
             ],
             accent: None,
             mono: None,
+            look: Look::default(),
         }
     }
 
@@ -123,6 +129,7 @@ impl Theme {
             ],
             accent: None,
             mono: None,
+            look: Look::default(),
         }
     }
 
@@ -295,6 +302,72 @@ impl Theme {
         )
     }
 
+    /// Infrared film, where leaves come out crimson: a magenta ground beside a
+    /// petrol rail, everything round.
+    pub fn infrared_two() -> Self {
+        let turquoise = hex(0x4fe0d0);
+        let tint = |v: u32, a: u8| {
+            let c = hex(v);
+            Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+        };
+        Theme {
+            accent: Some(turquoise),
+            look: Look {
+                rail: Some(Rail {
+                    bg: hex(0x06303a),
+                    fg: hex(0xffe6ee),
+                    accent: turquoise,
+                    well: hex(0x04222a),
+                    cats: None,
+                    texture: Texture {
+                        wash: Some(Wash {
+                            angle: 180.0,
+                            stops: vec![(0.0, tint(0x0e5a5c, 85)), (0.6, Color32::TRANSPARENT)],
+                        }),
+                        pattern: None,
+                    },
+                }),
+                bands: Some(Bands {
+                    added: hex(0x0d5558),
+                    removed: hex(0x8c1a34),
+                    added_word: hex(0x14787a),
+                    removed_word: hex(0xb8264a),
+                    prompt: hex(0x56273e),
+                }),
+                texture: Texture {
+                    wash: Some(Wash {
+                        angle: 160.0,
+                        stops: vec![
+                            (0.0, tint(0xa0104a, 102)),
+                            (0.45, Color32::TRANSPARENT),
+                            (1.0, tint(0x1a0430, 102)),
+                        ],
+                    }),
+                    pattern: None,
+                },
+                form: Form {
+                    round: Some(16.0),
+                    meter: 8.0,
+                    selected: Selected::Fill {
+                        fill: hex(0xff5d9e),
+                        text: hex(0x22000f),
+                    },
+                    ..Form::default()
+                },
+            },
+            ..Theme::from_hex(
+                0x3d0a24,
+                0xffe6ee,
+                0x4fe0d0,
+                0x3d0a24,
+                [
+                    0x561737, 0xff8160, 0x8be08a, 0xffc861, 0x8fb4ff, 0xff8cc6, 0x4fe0d0, 0xecc9d6,
+                    0xc08aa3, 0xff9c80, 0xaaf0a6, 0xffda8c, 0xb0caff, 0xffb0d8, 0x86f2e6, 0xfff7fa,
+                ],
+            )
+        }
+    }
+
     /// Monet's Rouen Cathedral series — one façade in more than thirty
     /// lights — as a theme that follows the clock. `hour` is local time,
     /// 0.0 to 24.0; the light between two of these is a blend of both, so the
@@ -385,6 +458,7 @@ impl Theme {
             ansi: std::array::from_fn(|i| mix(self.ansi[i], other.ansi[i])),
             accent: None,
             mono: None,
+            look: Look::default(),
         }
     }
 
@@ -401,6 +475,7 @@ impl Theme {
             ansi: ansi.map(hex),
             accent: None,
             mono: None,
+            look: Look::default(),
         }
     }
 
@@ -422,6 +497,7 @@ impl Theme {
         "workbench",
         "riso",
         "red-rock",
+        "infrared-two",
     ];
 
     /// Look up a built-in theme by config name.
@@ -442,6 +518,7 @@ impl Theme {
             "workbench" => Theme::workbench(),
             "riso" => Theme::riso(),
             "red-rock" => Theme::red_rock(),
+            "infrared-two" => Theme::infrared_two(),
             _ => Theme::monet_dark(),
         }
     }
@@ -467,6 +544,17 @@ impl Theme {
                 None => self.named(n),
             },
         }
+    }
+
+    /// [`Theme::resolve`] for a cell's background, where the bands a program
+    /// paints by value take the theme's own colours if it has them.
+    pub fn resolve_bg(&self, color: AnsiColor, overrides: &Colors) -> Color32 {
+        if let (Some(bands), AnsiColor::Spec(rgb)) = (&self.look.bands, color)
+            && let Some(band) = bands.of(rgb)
+        {
+            return band;
+        }
+        self.resolve(color, overrides)
     }
 
     /// A colour from outside the palette, for a `mono` theme: its brightness
@@ -645,6 +733,21 @@ mod tests {
         assert_eq!(
             Theme::monet_dark().resolve(AnsiColor::Spec(rgb), &none),
             to32(rgb)
+        );
+    }
+
+    /// A diff's band is the theme's, its text is not touched, and a theme
+    /// without bands of its own shows the diff as sent.
+    #[test]
+    fn a_theme_can_own_the_diff_bands() {
+        let none = Colors::default();
+        let added = AnsiColor::Spec(Rgb { r: 2, g: 40, b: 0 });
+        let t = Theme::infrared_two();
+        assert_eq!(t.resolve_bg(added, &none), t.look.bands.unwrap().added);
+        assert_eq!(t.resolve(added, &none), Color32::from_rgb(2, 40, 0));
+        assert_eq!(
+            Theme::monet_dark().resolve_bg(added, &none),
+            Color32::from_rgb(2, 40, 0)
         );
     }
 

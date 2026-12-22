@@ -247,8 +247,18 @@ pub const SETTINGS: &[SettingDef] = &[
                 "workbench",
                 "riso",
                 "red-rock",
+                "infrared-two",
             ],
         },
+    },
+    SettingDef {
+        key: "theme.texture",
+        label: "theme texture",
+        section: Section::Appearance,
+        doc: "Draw the gradient or pattern a theme has behind its text; off leaves a flat colour.",
+        note: &["Only some themes have one: infrared-two."],
+        needs_restart: false,
+        kind: Kind::Bool { default: true },
     },
     SettingDef {
         key: "window.opacity",

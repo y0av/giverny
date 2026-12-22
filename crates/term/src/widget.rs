@@ -42,6 +42,11 @@ pub struct RenderShared {
     /// `window.opacity`, as far as the window can show it: 1.0 wherever
     /// the window was not made see-through.
     pub opacity: f32,
+    /// `theme.texture`: whether the theme's texture is drawn.
+    pub texture: bool,
+    /// What the texture is laid out across: the whole area around the grids,
+    /// so it runs on through margins and splits. `None`: each grid alone.
+    pub ground: Option<Rect>,
     metrics: Option<(u32, CellMetrics)>,
     pub(crate) generation: u32,
     /// Ctrl+hover image previews, decoded once for every tab.
@@ -61,6 +66,8 @@ impl RenderShared {
             theme,
             font_size,
             opacity: 1.0,
+            texture: true,
+            ground: None,
             metrics: None,
             generation: 0,
             previews: crate::preview::Previews::default(),
@@ -71,6 +78,22 @@ impl RenderShared {
     pub fn set_theme(&mut self, theme: Theme) {
         self.theme = theme;
         self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// The terminal's empty background over `rect`: its colour, as solid as
+    /// the window is, and the theme's texture.
+    pub fn paint_ground(&self, painter: &egui::Painter, rect: Rect) {
+        painter.rect_filled(rect, 0.0, see_through(self.theme.bg, self.opacity));
+        painter.extend(self.texture_over(rect));
+    }
+
+    /// The texture alone, for the margins, which have a colour already.
+    pub fn texture_over(&self, rect: Rect) -> Vec<Shape> {
+        if !self.texture {
+            return Vec::new();
+        }
+        let area = self.ground.unwrap_or(rect);
+        self.theme.look.texture.shapes(area, rect, self.opacity)
     }
 
     pub(crate) fn metrics_for(&mut self, px: f32) -> CellMetrics {
@@ -530,7 +553,7 @@ impl TabView {
             return response;
         }
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, see_through(shared.theme.bg, shared.opacity));
+        shared.paint_ground(&painter, rect);
         // Search match rows, as bands across the grid.
         let search_bands: Vec<Rect> = self
             .search

@@ -16,6 +16,7 @@ mod park;
 mod paste_image;
 mod prompt_bar;
 mod prompt_copy;
+mod prompt_cut;
 mod rail;
 mod settings_ui;
 mod splash;
@@ -1082,6 +1083,8 @@ pub struct TabRuntime {
     pub prompt_bar: prompt_bar::Owner,
     /// The prompts in view with a copy button, kept between frames.
     pub prompt_copy: prompt_copy::Cache,
+    /// Claude's input line, with a cut button while Claude is idle.
+    pub prompt_cut: prompt_cut::Cache,
 }
 
 /// Rail width limits: narrow enough to be a strip, wide enough for long
@@ -2686,11 +2689,13 @@ impl App {
                     view: TabView::default(),
                     prompt_bar: prompt_bar::Owner::default(),
                     prompt_copy: prompt_copy::Cache::default(),
+                    prompt_cut: prompt_cut::Cache::default(),
                 });
                 entry.session = Some(session);
                 // A new session counts its changes from nothing again.
                 entry.prompt_bar = prompt_bar::Owner::default();
                 entry.prompt_copy = prompt_copy::Cache::default();
+                entry.prompt_cut = prompt_cut::Cache::default();
                 // Startup rc files may `cd` away from the spawn dir; verify
                 // and correct once the shell has settled. Not across the WSL
                 // boundary: what Windows can see of `wsl.exe` is its own
@@ -4519,9 +4524,10 @@ impl App {
         if let Some(rt) = self.rt.get_mut(&tab) {
             if let Some(session) = &mut rt.session {
                 // The wheel over the closed prompt bar, and over the
-                // prompts' copy buttons, scrolls the terminal under them.
+                // prompts' copy and cut buttons, scrolls the terminal under them.
                 rt.view.wheel_through(
-                    std::iter::once(prompt_bar::layer(tab))
+                    [prompt_bar::layer(tab), prompt_cut::layer(tab)]
+                        .into_iter()
                         .chain(prompt_copy::layers(tab, rt.prompt_copy.last())),
                 );
                 rt.view.owns_keys = focused;
@@ -4651,6 +4657,43 @@ impl App {
                         }
                     }
                     None => rt.prompt_copy.clear(),
+                }
+                // A cut button on Claude's input line, only while Claude is
+                // idle: Ctrl+C clears the input then, and mid-turn it
+                // interrupts Claude instead.
+                let idle = matches!(
+                    self.claude.state_of(tab),
+                    claude_watch::ClaudeState::Idle | claude_watch::ClaudeState::DoneUnseen
+                );
+                if idle && !covering && session.at_bottom() {
+                    let cols = usize::from(size.cols);
+                    let input = rt.prompt_cut.get(session.content_seq(), || {
+                        prompt_cut::find(&session.viewport_rows(), cols, |row| {
+                            session.faint_from(row, prompt_cut::TEXT_COLUMN)
+                        })
+                    });
+                    if let Some(input) = input
+                        && prompt_cut::show(
+                            ctx,
+                            &self.chrome,
+                            response.rect,
+                            size.cols,
+                            cell,
+                            tab,
+                            input,
+                        )
+                    {
+                        // The key a person would press, encoded as theirs is.
+                        if let Some(ctrl_c) =
+                            giverny_term::input::encode_key(Key::C, Modifiers::CTRL, session.mode())
+                        {
+                            session.note_user_input();
+                            session.write(ctrl_c);
+                        }
+                        self.focus_terminal = true;
+                    }
+                } else {
+                    rt.prompt_cut.clear();
                 }
             } else {
                 ui.centered_and_justified(|ui| {

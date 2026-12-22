@@ -627,6 +627,15 @@ fn merge_rows(members: Vec<RowData>, focus: TabId) -> Option<RowData> {
     })
 }
 
+/// The terminals of `id`'s rail row that a stop would end.
+fn row_stoppable(app: &App, id: TabId) -> Vec<TabId> {
+    app.ws
+        .row_tabs(id)
+        .into_iter()
+        .filter(|&t| app.stoppable(t))
+        .collect()
+}
+
 /// Counts a header carries: how many, how many working, how many want you.
 ///
 /// Working is every tab whose mark says something runs — the agent itself
@@ -1282,6 +1291,16 @@ fn category_header(
             });
             ui.close();
         }
+        // Every started tab here, kept for next time.
+        let started: Vec<TabId> = cat
+            .rows
+            .iter()
+            .flat_map(|r| row_stoppable(app, r.id))
+            .collect();
+        if !started.is_empty() && ui.button("stop all").clicked() {
+            actions.push(Action::StopTabs(started));
+            ui.close();
+        }
         let Some(id) = as_category else { return };
         ui.menu_button("account", |ui| {
             if ui.button("(inherit)").clicked() {
@@ -1764,6 +1783,32 @@ impl Mark {
     }
 }
 
+/// How far left of the close the pause button sits, and the room a title
+/// leaves it.
+const PAUSE_W: f32 = 18.0;
+
+/// Whether a row shows the pause button on hover: its shell is live —
+/// started and not exited, an idle one at its prompt included, so a click
+/// can end it and keep the tab. Never an exited shell or a tab not started:
+/// nothing runs there to stop.
+fn pausable(row: &RowData) -> bool {
+    row.started && !row.exited
+}
+
+/// The pause glyph, two upright strokes the size of the close's × beside
+/// it: six pixels tall on the ×'s own line (it sits a pixel below the
+/// button's centre), a pixel wide each, two apart. On the half pixel, so
+/// each stroke covers one column whole rather than two by halves.
+fn pause_mark(p: &egui::Painter, center: Pos2, color: Color32) {
+    let stroke = Stroke::new(1.0, color);
+    for dx in [-1.5, 1.5] {
+        p.line_segment(
+            [center + Vec2::new(dx, -2.0), center + Vec2::new(dx, 4.0)],
+            stroke,
+        );
+    }
+}
+
 /// A row's status mark (see [`Mark`]) at `dot`. `rect` is what an animated
 /// mark keeps repainting.
 fn draw_mark(
@@ -1976,6 +2021,18 @@ fn tab_row(
         return rect;
     }
 
+    // The pause button left of the close: on a hovered live row, idle
+    // shell included, for every live terminal of a split. The title stops
+    // short of it.
+    let pause: Vec<TabId> = if hovered && pausable(row) {
+        row_stoppable(app, row.id)
+            .into_iter()
+            .filter(|&t| app.ws.tab(t).is_some_and(|t| !t.exited))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     // A split says so at the row's end, where the close button would be
     // when hovered: how its terminals are laid out matters less than that
     // there are several behind one row.
@@ -1995,7 +2052,8 @@ fn tab_row(
         }
     }
     // Title (char-budget truncation; the rail is monospace).
-    let char_budget = ((width - 68.0 - glyph_w) / 7.2).max(4.0) as usize;
+    let reserved = if pause.is_empty() { glyph_w } else { PAUSE_W };
+    let char_budget = ((width - 68.0 - reserved) / 7.2).max(4.0) as usize;
     p.text(
         Pos2::new(rect.min.x + 44.0, rect.min.y + 13.0),
         Align2::LEFT_CENTER,
@@ -2048,6 +2106,31 @@ fn tab_row(
             return rect;
         }
     }
+    // Pause on hover, just left of the close and drawn as it is: dim, lit
+    // the close's red under the pointer. Two strokes, not a typed ‖, which
+    // a font may lack. It stops the tab as right-click "stop" does, with
+    // no confirm.
+    if !pause.is_empty() {
+        let pause_rect = Rect::from_min_size(
+            Pos2::new(rect.max.x - 24.0 - PAUSE_W, rect.min.y + 4.0),
+            Vec2::splat(18.0),
+        );
+        let button = ui.interact(
+            pause_rect,
+            ui.scope_id().with(("tab-pause", row.id.0)),
+            Sense::click(),
+        );
+        let color = if button.hovered() {
+            Color32::from_rgb(0xd9, 0x7f, 0x70)
+        } else {
+            dim
+        };
+        pause_mark(&p, pause_rect.center(), color);
+        if button.clicked() {
+            actions.push(Action::StopNow(pause));
+            return rect;
+        }
+    }
 
     // Right-click: tab management.
     resp.context_menu(|ui| {
@@ -2095,6 +2178,17 @@ fn tab_row(
             });
         }
         ui.separator();
+        // Ends what runs here and keeps the tab for next time: a split's
+        // every terminal that runs.
+        let stoppable = row_stoppable(app, row.id);
+        let stop = match stoppable.len() {
+            1 => "stop".to_string(),
+            n => format!("stop all {n} terminals"),
+        };
+        if !stoppable.is_empty() && ui.button(stop).clicked() {
+            actions.push(Action::StopTabs(stoppable));
+            ui.close();
+        }
         let label = if row.panes > 1 {
             format!("close all {} terminals", row.panes)
         } else {
@@ -3398,6 +3492,30 @@ mod tests {
             ..unseen(row(ClaudeState::None))
         };
         assert!(!ticks(&[exited]));
+    }
+
+    /// The pause button shows on every live tab: a Claude idle or working,
+    /// a shell running a command or idle at its prompt; never an exited
+    /// shell, nor a tab not started.
+    #[test]
+    fn the_pause_button_shows_on_a_live_tab() {
+        use super::pausable;
+        assert!(pausable(&row(ClaudeState::Idle)));
+        assert!(pausable(&row(ClaudeState::Busy)));
+        assert!(pausable(&row(ClaudeState::NeedsYou)));
+        assert!(pausable(&RowData {
+            running: true,
+            ..row(ClaudeState::None)
+        }));
+        assert!(pausable(&row(ClaudeState::None)), "an idle shell");
+        assert!(!pausable(&RowData {
+            exited: true,
+            ..row(ClaudeState::None)
+        }));
+        assert!(!pausable(&RowData {
+            started: false,
+            ..row(ClaudeState::Idle)
+        }));
     }
 
     /// A row in `claude` state, started, live, in no background shell.

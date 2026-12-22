@@ -19,6 +19,7 @@ mod prompt_copy;
 mod rail;
 mod settings_ui;
 mod splash;
+mod tab_stop;
 mod taskbar;
 #[cfg(test)]
 mod test_frame;
@@ -978,6 +979,15 @@ pub enum Action {
     SetRailView(giverny_core::state::RailView),
     /// Fold a repository's group away. The empty path is the "no repo" group.
     ToggleRepoCollapse(PathBuf),
+    /// The rail's `stop` / `stop all`: end what these tabs run and keep the
+    /// tabs, asking first when more than an idle prompt would die.
+    StopTabs(Vec<TabId>),
+    /// The pause button beside a row's ×: stop its terminals as
+    /// [`Action::StopTabs`] does, without the confirm — the button is the
+    /// user's own click on what is running.
+    StopNow(Vec<TabId>),
+    /// The stop confirm's answer: stop them (`true`), or leave them be.
+    ConfirmStop(bool),
     /// Open a terminal beside `from`, in its row.
     Split {
         from: TabId,
@@ -1013,6 +1023,12 @@ pub enum Action {
     /// Take a terminal out of its split onto a row of its own, at a place
     /// in the rail.
     DetachTo(TabId, CategoryId, usize),
+}
+
+/// A stop waiting on its confirm: the tabs, and what in them would die.
+pub struct StopConfirm {
+    pub tabs: Vec<TabId>,
+    pub lines: Vec<String>,
 }
 
 /// One Ctrl+Tab walk. The order is snapshotted at the first press so that
@@ -1296,6 +1312,17 @@ pub struct App {
     /// the shell marks its prompts, which the two-second foreground poll
     /// would miss for an `ls`.
     osc_running: HashSet<TabId>,
+    /// The command each tab's shell has in front, as the foreground poll saw
+    /// it, and since when: what a stop's confirm names.
+    fg_since: HashMap<TabId, (String, Instant)>,
+    /// A stop asked for that waits on its confirm.
+    pub stop_confirm: Option<StopConfirm>,
+    /// The tabs stopped while they were on screen, in any window and any
+    /// terminal of a split: each stays stopped, showing its saved
+    /// scrollback, until it is clicked or chosen again. An agent tab shows
+    /// its parked screen instead, and `behavior.resume = "focus"` leaves it
+    /// there as long. Any other stopped tab starts as a restored one does.
+    held: HashMap<TabId, walk::Preview>,
     /// Each tab's input count (`Session::input_seq`) when its last command
     /// finished. A finish with nothing typed since is none you ran: the rc
     /// file's own `$(dircolors)` as a shell starts, a prompt hook's helper
@@ -1847,6 +1874,9 @@ impl App {
             unseen_done: HashSet::new(),
             fg_running: HashMap::new(),
             osc_running: HashSet::new(),
+            fg_since: HashMap::new(),
+            stop_confirm: None,
+            held: HashMap::new(),
             finish_input: HashMap::new(),
             repo_cache: HashMap::new(),
             repo_rx: None,
@@ -2173,6 +2203,8 @@ impl App {
             }
             Action::Select(id) => {
                 self.end_switch();
+                // A stopped tab clicked starts.
+                self.held.remove(&id);
                 self.ws.set_active(id);
                 self.refresh_tab_info(id);
                 self.mark_seen(id);
@@ -2246,12 +2278,37 @@ impl App {
                     }
                 }
             }
+            Action::StopTabs(tabs) => {
+                let tabs: Vec<TabId> = tabs.into_iter().filter(|&t| self.stoppable(t)).collect();
+                if tabs.is_empty() {
+                    return;
+                }
+                let lines = self.what_dies(&tabs);
+                if lines.is_empty() {
+                    self.stop_tabs(ctx, &tabs);
+                } else {
+                    // Asked in the window the stop came from.
+                    self.overlay_owner = self.current_window;
+                    self.stop_confirm = Some(StopConfirm { tabs, lines });
+                }
+            }
+            Action::StopNow(tabs) => self.stop_tabs(ctx, &tabs),
+            Action::ConfirmStop(yes) => {
+                if let Some(asked) = self.stop_confirm.take()
+                    && yes
+                {
+                    self.stop_tabs(ctx, &asked.tabs);
+                }
+                self.focus_terminal = true;
+            }
             Action::Respawn(id) => {
+                self.held.remove(&id);
                 self.spawn_session(ctx, id, None);
                 self.queue_resume(id, ctx);
                 self.focus_terminal = true;
             }
             Action::Resume(id) => {
+                self.held.remove(&id);
                 self.resume_parked(ctx, id, true);
                 self.focus_terminal = true;
             }
@@ -3776,6 +3833,15 @@ impl App {
             // A command seen in front last time and gone now has finished.
             // Only one seen this run: see `fg_running`.
             let running = cmd.is_some();
+            match &cmd {
+                Some(line) if self.fg_since.get(&id).is_none_or(|(was, _)| was != line) => {
+                    self.fg_since.insert(id, (line.clone(), Instant::now()));
+                }
+                Some(_) => {}
+                None => {
+                    self.fg_since.remove(&id);
+                }
+            }
             if self.fg_running.insert(id, running) == Some(true) && !running {
                 self.command_finished(id);
             }
@@ -3963,6 +4029,119 @@ impl App {
         ));
     }
 
+    /// Can tab `id` be stopped: it is started.
+    pub fn stoppable(&self, id: TabId) -> bool {
+        self.rt.contains_key(&id)
+    }
+
+    /// What stopping `tabs` would end beyond an idle prompt, one line each
+    /// for the confirm: a command in front (`cargo build (3m)`), a Claude
+    /// working or with work of its own in the background, Codex working.
+    /// Empty when every one of them idles, and the stop goes without asking.
+    fn what_dies(&self, tabs: &[TabId]) -> Vec<String> {
+        use claude_watch::ClaudeState;
+        let several = tabs.len() > 1;
+        let mut out = Vec::new();
+        for &id in tabs {
+            let Some(tab) = self.ws.tab(id) else { continue };
+            let mut what = Vec::new();
+            let ct = self.claude.tabs.get(&id);
+            let claude_here =
+                ct.is_some_and(|c| c.session_id.is_some() || c.state != ClaudeState::None);
+            if let Some((line, since)) = self.fg_since.get(&id)
+                && self.fg_running.get(&id) == Some(&true)
+                && !claude_here
+                && !tab_stop::is_agent(line)
+            {
+                what.push(format!(
+                    "{} ({})",
+                    tab_stop::command(line, 40),
+                    tab_stop::took(since.elapsed())
+                ));
+            }
+            if let Some(c) = ct {
+                if c.state == ClaudeState::Busy {
+                    what.push("claude: working".into());
+                }
+                if c.agents {
+                    what.push("claude: subagents running".into());
+                }
+                if c.background {
+                    what.push("claude: background shell running".into());
+                }
+            }
+            if self.codex.state_of(id) == giverny_core::agent::AgentState::Busy {
+                what.push("codex: working".into());
+            }
+            let title = several.then(|| tab.display_title(&self.cfg.titles));
+            out.extend(tab_stop::lines_for(title.as_deref(), what));
+        }
+        out
+    }
+
+    /// Stop each of `tabs` ([`App::stop_tab`]).
+    fn stop_tabs(&mut self, ctx: &egui::Context, tabs: &[TabId]) {
+        for &id in tabs {
+            self.stop_tab(ctx, id);
+        }
+        self.state_dirty = true;
+    }
+
+    /// End what tab `id` runs and keep the tab: back to the state a tab
+    /// restored after a restart is in — not started, its saved scrollback,
+    /// its folder, title, account and the conversation it resumes — so the
+    /// next focus starts it the way a restored tab starts
+    /// ([`App::queue_resume`]). What runs ends as closing a tab ends it, and
+    /// what outlives that is terminated ([`tab_stop::end`]).
+    ///
+    /// An agent tab comes out of it parked, as [`App::park_tab`] leaves one:
+    /// its last screen and the resume button. Unlike a park, a stop takes an
+    /// agent that is working, or has work in the background, too.
+    fn stop_tab(&mut self, ctx: &egui::Context, id: TabId) {
+        if !self.stoppable(id) {
+            return;
+        }
+        let agent = self.agent_tab(id);
+        // What the restart's tab would come back with: a last look, whatever
+        // the sweep saved before.
+        self.snapshots.remove(&id);
+        self.snapshot_tab(id);
+        let Some(rt) = self.rt.remove(&id) else {
+            return;
+        };
+        if let Some(session) = rt.session {
+            let tree = session.child_pid.map(tab_stop::tree).unwrap_or_default();
+            tracing::info!("tab {id:?}: stopping ({} process(es))", tree.len());
+            tab_stop::end(session, tree, move || {
+                tracing::info!("tab {id:?}: stopped");
+            });
+        }
+        if let Some(tab) = self.ws.tab_mut(id) {
+            tab.exited = false;
+        }
+        self.fg_running.remove(&id);
+        self.osc_running.remove(&id);
+        self.fg_since.remove(&id);
+        self.claude.tabs.remove(&id);
+        self.codex.tabs.remove(&id);
+        self.finish_input.remove(&id);
+        self.snapshots.remove(&id);
+        self.pending_inject.retain(|(_, tab, _)| *tab != id);
+        prompt_bar::hide(ctx, id);
+        if agent {
+            self.park.parked(id, Instant::now());
+            match state::load_screen(&self.paths, id) {
+                Some(text) => self.park.set_view(id, &text),
+                None => self.park.forget_view(id),
+            }
+        }
+        if self.on_screen(id) {
+            let dump = state::load_snapshot(&self.paths, id);
+            self.held
+                .insert(id, walk::Preview::new(id, dump.as_deref()));
+        }
+    }
+
     /// Queue the auto-resume command for a freshly restored tab. False when
     /// there is nothing to resume: no conversation recorded, or none left on
     /// disk to come back to.
@@ -4070,6 +4249,7 @@ impl App {
         prompt_bar::hide(ctx, id);
         self.osc_running.remove(&id);
         self.fg_running.remove(&id);
+        self.fg_since.remove(&id);
         self.finish_input.remove(&id);
         self.snapshots.remove(&id);
         self.pending_inject.retain(|(_, tab, _)| *tab != id);
@@ -4469,15 +4649,19 @@ impl App {
             && (self.palette.is_some()
                 || self.session_picker.is_some()
                 || self.keys_overlay.is_some()
+                || self.stop_confirm.is_some()
                 || self.rename.is_some());
 
         // A parked agent tab (every one, after a restart): the last screen
         // its conversation drew and a button to resume it. With
         // `behavior.resume = "focus"` it resumes as soon as it is shown, as
         // every restored tab did before parking; not while a keyboard walk
-        // is held over it, as below.
+        // is held over it, as below, nor one just stopped on screen.
         if let Some(agent) = self.parked_agent(tab) {
-            if self.cfg.behavior.resume == config::Resume::Focus && !walking {
+            if self.cfg.behavior.resume == config::Resume::Focus
+                && !walking
+                && !self.held.contains_key(&tab)
+            {
                 self.resume_parked(ctx, tab, false);
             } else {
                 let paths = &self.paths;
@@ -4499,12 +4683,15 @@ impl App {
         // Lazy restore: a tab from a previous run spawns its shell on
         // first focus, pre-seeded with its saved scrollback. Not while a
         // keyboard walk is held over it: the walk may only be passing
-        // through, and the tab it stops on starts when Ctrl comes up.
-        if walk::starts_now(
-            self.rt.contains_key(&tab),
-            self.ws.tab(tab).is_some_and(|t| t.exited),
-            walking,
-        ) {
+        // through, and the tab it stops on starts when Ctrl comes up. Nor a
+        // tab stopped while on screen.
+        if !self.held.contains_key(&tab)
+            && walk::starts_now(
+                self.rt.contains_key(&tab),
+                self.ws.tab(tab).is_some_and(|t| t.exited),
+                walking,
+            )
+        {
             let preseed = state::load_snapshot(&self.paths, tab)
                 .map(|dump| format!("{dump}\x1b[0m\x1b[2m── restored ──\x1b[0m\r\n\r\n"));
             self.spawn_session(ctx, tab, preseed);
@@ -4657,6 +4844,21 @@ impl App {
                     ui.label("no session");
                 });
             }
+        } else if let Some(preview) = self.held.get(&tab) {
+            // A tab stopped while on screen shows its saved scrollback until
+            // it is clicked.
+            let rect = ui.available_rect_before_wrap();
+            preview.show(ui, rect, &self.chrome, self.shared.font_size, walk::STOPPED);
+            if ui
+                .interact(
+                    rect,
+                    ui.scope_id().with(("stopped-tab", tab.0)),
+                    egui::Sense::click(),
+                )
+                .clicked()
+            {
+                actions.push(Action::Select(tab));
+            }
         } else if walking && focused {
             // A walk passing over a tab that has not started: its saved
             // scrollback, read-only, until Ctrl comes up.
@@ -4666,7 +4868,7 @@ impl App {
             }
             if let Some(preview) = &self.walk_preview {
                 let rect = ui.available_rect_before_wrap();
-                preview.show(ui, rect, &self.chrome, self.shared.font_size);
+                preview.show(ui, rect, &self.chrome, self.shared.font_size, walk::WALKING);
             }
         }
         grid_rect
@@ -4887,6 +5089,7 @@ impl App {
             actions.extend(overlays::palette_ui(self, &ctx));
             actions.extend(overlays::sessions_ui(self, &ctx));
             actions.extend(keymap::overlay_ui(self, &ctx));
+            actions.extend(overlays::stop_confirm_ui(self, &ctx));
         }
 
         for action in actions {
@@ -5371,8 +5574,8 @@ impl eframe::App for App {
         self.note_unseen_turns();
         let now = Instant::now();
         for (id, session, config_dir) in effects.captured {
-            // A parked tab's agent ending is the park, not the conversation:
-            // the tab keeps it, to resume.
+            // A parked or stopped tab's agent ending is the park or the stop,
+            // not the conversation: the tab keeps it, to resume.
             if session.is_none() && self.park.end_is_quiet(id, self.rt.contains_key(&id), now) {
                 continue;
             }
@@ -5408,6 +5611,18 @@ impl eframe::App for App {
             giverny_term::pace::until_next_tick(true, ctx.input(|i| i.predicted_dt))
                 + Duration::from_millis(500),
         );
+
+        // A tab stopped on screen is held only until it leaves the screen,
+        // in whichever window it was.
+        let gone: Vec<TabId> = self
+            .held
+            .keys()
+            .copied()
+            .filter(|&t| !self.on_screen(t))
+            .collect();
+        for id in gone {
+            self.held.remove(&id);
+        }
 
         self.walk_held = None;
         self.window_ui(ui);

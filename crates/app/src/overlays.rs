@@ -180,7 +180,7 @@ pub fn stop_confirm_ui(app: &App, ctx: &egui::Context) -> Vec<Action> {
     if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
         actions.push(Action::ConfirmStop(true));
     }
-    let shown = egui::Modal::new(egui::Id::new("stop-confirm"))
+    let shown = egui::Modal::new(egui::Id::unique("stop-confirm"))
         .frame(
             egui::Frame::popup(&ctx.global_style())
                 .fill(c.panel)

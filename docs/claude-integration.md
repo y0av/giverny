@@ -45,6 +45,8 @@ cd "<transcript cwd>" && CLAUDE_CONFIG_DIR="<dir>" command claude --resume <id>
 
 `claude --resume` only finds a conversation from the directory it ran in — using the tab's current directory fails once you've `cd`'d. `command` bypasses shell wrapper functions named `claude`. If the session is already live elsewhere, resume is skipped: two writers interleave into one transcript.
 
+If your token comes from a wrapper (for example a long-lived token from `claude setup-token`, put into `CLAUDE_CODE_OAUTH_TOKEN` by a shell function or alias), resumed sessions never see it and start at "Login expired · Please run /login". Put the token somewhere `command claude` still reaches. Either export `CLAUDE_CODE_OAUTH_TOKEN` in your environment, or, with one token per account, put a small `claude` script early on your `PATH` that picks the token from `CLAUDE_CONFIG_DIR` and runs the real binary.
+
 ## Accounts
 
 An account is a `CLAUDE_CONFIG_DIR`. Giverny finds them, in order: `~/.claude`; `$CLAUDE_CONFIG_DIR`; a shallow scan of `~` and `~/.config` for `claude*` directories that contain an identity file or a session registry; `$CCTOP_CONFIG_DIRS` if you happen to keep one; and `behavior.extra_profile_dirs` from the config.

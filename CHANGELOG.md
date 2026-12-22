@@ -1,23 +1,20 @@
 # Changelog
 
-## Unreleased
+## v1.10.0 — 2026-12-22
 
 - **New theme: infrared-two.** A crimson terminal beside a petrol-blue
-  rail, with rounded rows and a pink selected tab. Claude Code's diffs show
-  in turquoise and red. `theme.texture = false` turns its background
-  gradient off.
-- **Themes can do more than colours.** A theme can now give the rail its own
-  colours, recolour Claude Code's diffs, draw a gradient or pattern behind
-  the text, and change corners and how the selected tab is marked.
-- **Existing themes, touched up.** Synthwave gets a neon horizon, a darker
-  rail and a framed tab; phosphor gets faint scanlines and square corners;
-  workbench gets square corners and a solid orange tab. Synthwave,
-  workbench, monet-light, both catppuccins, riso and red-rock show Claude
-  Code's diffs in their own colours. Gruvbox's red and the gray in
-  tokyo-night and nord are easier to read.
-- **Settings fit a small window.** Long descriptions wrap instead of being
-  cut, and in a narrow window the sections move to the top and each control
-  goes under its label. The selected option is easier to read.
+  rail, with rounded rows and a pink selected tab.
+- **Themes do more than colours.** They can colour the rail and Claude Code's
+  diffs, draw a gradient or pattern behind the text, and change corners and
+  the selected tab. Synthwave gets a neon horizon, a darker rail and a
+  framed tab; phosphor gets faint scanlines; workbench gets square corners
+  and a solid orange tab; several others get diffs in their own colours.
+  `theme.texture = false` turns the backgrounds off.
+- **Easier to read.** Red in gruvbox, gray in tokyo-night and nord, and the
+  selected option in settings.
+- **Settings fit a small window.** Text wraps instead of being cut, and in a
+  narrow window each control goes under its label. Settings now opens from
+  a gear at the top of the rail.
 - **Image previews.** Hold Ctrl over a path to a PNG, JPEG, GIF or WebP
   file, such as a screenshot Claude just saved, and the image shows beside
   it with its size. A tab running ssh, mosh or a container shell shows no

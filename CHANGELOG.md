@@ -5,6 +5,9 @@
 - **Updating on Linux finishes.** Once the new version was installed, the
   rail went back to "update" instead of restarting into it. It now restarts,
   and an update installed by hand in any tab shows the restart button.
+- **The resume button is in the middle of a parked tab.** It sits on a small
+  panel over the last screen, which now takes the tab's full height, instead
+  of in a bar at the bottom.
 
 ## v1.10.0 — 2026-12-22
 

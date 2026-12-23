@@ -2540,7 +2540,8 @@ impl App {
                 // conversation. Hand over to the new binary and go.
                 self.closing = true;
                 self.persist_all();
-                let exe = std::env::current_exe().unwrap_or_else(|_| "giverny".into());
+                // Not `current_exe`: after an update that is `… (deleted)`.
+                let exe = giverny_claude::hooks::running_exe().unwrap_or_else(|| "giverny".into());
                 match std::process::Command::new(exe)
                     .args(std::env::args_os().skip(1))
                     .spawn()
@@ -3887,9 +3888,11 @@ impl App {
                 self.update = found;
             }
         }
-        // While an install is running in its tab, watch for the binary being
-        // replaced: that is the moment a restart has something to pick up.
-        if self.update_job.is_some() && !self.update_installed {
+        // Watch for the binary being replaced: that is the moment a restart
+        // has something to pick up. Always, not only while the update button's
+        // install runs, since the installer can be run by hand in any tab.
+        // Only the button's own install restarts without asking.
+        if !self.update_installed && self.exe_mtime.is_some() {
             self.update_installed =
                 update::binary_mtime().is_some_and(|at| Some(at) != self.exe_mtime);
         }

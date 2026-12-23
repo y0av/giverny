@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Updating on Linux finishes.** Once the new version was installed, the
+  rail went back to "update" instead of restarting into it. It now restarts,
+  and an update installed by hand in any tab shows the restart button.
+
 ## v1.10.0 — 2026-12-22
 
 - **New theme: infrared-two.** A crimson terminal beside a petrol-blue

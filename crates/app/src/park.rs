@@ -5,7 +5,8 @@
 //! back: its terminal is closed (the conversation is on disk, and resumes
 //! from there exactly as it does after a restart), and what the tab shows in
 //! the meantime is the last screen its agent drew, grayed, with a button to
-//! resume it. Every agent tab starts parked after a restart.
+//! resume it, on a small panel over the middle. Every agent tab starts parked
+//! after a restart.
 //!
 //! Parking closes the terminal rather than typing `/exit` into it: an unsent
 //! draft in the prompt would take the `/exit` as more text and send it as a
@@ -25,12 +26,22 @@ use giverny_term::widget::RenderShared;
 
 use crate::chrome::Chrome;
 
-/// Height of the bar under a parked tab's screen.
-const BAR_H: f32 = 60.0;
-
 /// The resume button: centred and roomy, but drawn quiet like the settings
 /// button, so a window of parked tabs is not a wall of accent colour.
 const BUTTON: Vec2 = Vec2::new(200.0, 34.0);
+
+/// Around what the panel holds, up to its edge.
+const PANEL_PAD: f32 = 10.0;
+/// Between the button and the label under it.
+const LABEL_GAP: f32 = 7.0;
+/// What the panel with its label leaves free of the tab on every side; in a
+/// tighter pane the label gives way.
+const PANEL_MARGIN: f32 = 12.0;
+/// The panel is at least this solid however see-through the window is: it is
+/// read against the text of the screen under it.
+const PANEL_OPACITY: f32 = 0.85;
+/// The panel's writing.
+const LABEL_FONT: FontId = FontId::proportional(12.0);
 
 /// How long a resuming tab keeps its preview up at most: past it, whatever
 /// the terminal shows is the better answer.
@@ -303,7 +314,7 @@ impl Park {
     }
 }
 
-/// What the bar under a parked screen says.
+/// What the panel over a parked screen says.
 pub enum Bar<'a> {
     /// Parked: the button resumes it. `agent` names it ("Claude", "Codex").
     Parked {
@@ -314,7 +325,7 @@ pub enum Bar<'a> {
 }
 
 /// Draw a parked tab into the rest of `ui`: its last screen, grayed, and the
-/// bar under it. True when the tab was asked to resume.
+/// panel over the middle of it. True when the tab was asked to resume.
 pub fn show(
     ui: &mut egui::Ui,
     shared: &mut RenderShared,
@@ -323,9 +334,7 @@ pub fn show(
     bar: Bar<'_>,
 ) -> bool {
     let rect = ui.available_rect_before_wrap();
-    let screen = Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.max.y - BAR_H));
-    let bar_rect = Rect::from_min_max(egui::pos2(rect.min.x, screen.max.y), rect.max);
-    let resume = show_in(ui, screen, bar_rect, shared, chrome, view, bar);
+    let resume = show_in(ui, rect, shared, chrome, view, bar);
     // The space is taken, with no widget of its own over the button.
     ui.advance_cursor_after_rect(rect);
     resume
@@ -340,84 +349,140 @@ pub fn cover(
     chrome: &Chrome,
     view: Option<&mut FrozenView>,
 ) {
-    let screen = Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.max.y - BAR_H));
-    let bar_rect = Rect::from_min_max(egui::pos2(rect.min.x, screen.max.y), rect.max);
     // Over the terminal: it takes no click while covered.
     ui.interact(
         rect,
         ui.scope_id().with("park-cover"),
         Sense::click_and_drag(),
     );
-    show_in(ui, screen, bar_rect, shared, chrome, view, Bar::Resuming);
+    show_in(ui, rect, shared, chrome, view, Bar::Resuming);
 }
 
 fn show_in(
     ui: &mut egui::Ui,
-    screen: Rect,
-    bar_rect: Rect,
+    rect: Rect,
     shared: &mut RenderShared,
     chrome: &Chrome,
     view: Option<&mut FrozenView>,
     bar: Bar<'_>,
 ) -> bool {
+    let painter = ui.painter_at(rect);
+    // The room kept for the label is the longer agent name's, in every tab
+    // and while one resumes, so the panel is the same size in all.
+    let label = painter.layout_no_wrap(label_text("Claude"), LABEL_FONT, chrome.dim);
+    let panel = place_panel(rect, label.size());
     match view {
         Some(view) => {
-            ui.scope_builder(UiBuilder::new().max_rect(screen), |ui| {
+            ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
                 view.show(ui, shared);
             });
         }
         None => {
-            let painter = ui.painter_at(screen);
             // As see-through as a live terminal: a solid fill would read as
             // a black hole next to the others.
-            shared.paint_ground(&painter, screen);
-            painter.text(
-                screen.center(),
-                Align2::CENTER_CENTER,
-                "no screen saved for this conversation yet",
+            shared.paint_ground(&painter, rect);
+            // Above the panel, wrapped in a narrow pane.
+            let mut note = egui::text::LayoutJob::simple(
+                "no screen saved for this conversation yet".to_owned(),
                 FontId::proportional(13.0),
                 chrome.dim,
+                (rect.width() - 2.0 * PANEL_MARGIN).max(1.0),
             );
+            note.halign = egui::Align::Center;
+            let note = painter.layout_job(note);
+            let top = panel.ground.min.y - PANEL_MARGIN - note.size().y;
+            if top >= rect.min.y {
+                painter.galley(egui::pos2(rect.center().x, top), note, chrome.dim);
+            }
         }
     }
-    let painter = ui.painter_at(bar_rect);
-    painter.rect_filled(bar_rect, 0.0, see_through(chrome.panel, shared.opacity));
-    painter.hline(
-        bar_rect.x_range(),
-        bar_rect.min.y,
-        egui::Stroke::new(1.0, chrome.dim.gamma_multiply(0.3)),
+    show_panel(ui, &painter, &panel, shared.opacity, chrome, bar)
+}
+
+fn label_text(agent: &str) -> String {
+    format!("parked · {agent} is not running")
+}
+
+/// Where the parts of the panel go.
+#[derive(Debug)]
+struct Panel {
+    /// All of it, in the middle of the tab.
+    ground: Rect,
+    button: Rect,
+    /// The middle of the label's top edge, where there is room for one.
+    label: Option<egui::Pos2>,
+}
+
+/// Lay the panel out in the middle of `area`, with a `label` this big under
+/// its button where that fits. It is the same whatever the panel says, so
+/// nothing moves when the button is pressed.
+fn place_panel(area: Rect, label: Vec2) -> Panel {
+    // Whole points, for a crisp outline.
+    let label = label.ceil();
+    let pad = Vec2::splat(2.0 * PANEL_PAD);
+    let labelled = Vec2::new(BUTTON.x.max(label.x), BUTTON.y + LABEL_GAP + label.y) + pad;
+    let room = area.size() - Vec2::splat(2.0 * PANEL_MARGIN);
+    let fits = labelled.x <= room.x && labelled.y <= room.y;
+    // In a pane smaller than the button, the button shrinks to stay inside.
+    let button = BUTTON.min((area.size() - Vec2::splat(4.0)).max(Vec2::ZERO));
+    let size = if fits {
+        labelled
+    } else {
+        (button + pad).min(area.size())
+    };
+    let ground = Rect::from_min_size((area.center() - size / 2.0).round(), size).intersect(area);
+    let button = if fits {
+        let top = egui::pos2(ground.center().x - button.x / 2.0, ground.min.y + PANEL_PAD);
+        Rect::from_min_size(top, button)
+    } else {
+        Rect::from_center_size(ground.center(), button)
+    };
+    Panel {
+        ground,
+        button,
+        label: fits.then(|| egui::pos2(ground.center().x, button.max.y + LABEL_GAP)),
+    }
+}
+
+/// The panel itself: the resume button with what the tab is under it, or that
+/// it is resuming. True when the button was pressed.
+fn show_panel(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    panel: &Panel,
+    opacity: f32,
+    chrome: &Chrome,
+    bar: Bar<'_>,
+) -> bool {
+    // A press beside the button is not one on the screen under the panel.
+    // The keyboard has nothing to do here, so it takes no focus.
+    ui.interact(
+        panel.ground,
+        ui.scope_id().with("park-panel"),
+        Sense::CLICK | Sense::DRAG,
     );
-    let mut resume = false;
+    painter.rect(
+        panel.ground,
+        chrome.corner(8.0, panel.ground.height()),
+        see_through(chrome.panel, opacity.max(PANEL_OPACITY)),
+        Stroke::new(chrome.form.line, chrome.dim.gamma_multiply(0.3)),
+        StrokeKind::Inside,
+    );
     match bar {
         Bar::Parked {
             agent,
             focus_button,
         } => {
-            let galley = ui.painter().layout_no_wrap(
-                format!("parked · {agent} is not running"),
-                FontId::proportional(13.0),
-                chrome.dim,
-            );
-            let mid = bar_rect.center().y;
-            let label_x = bar_rect.min.x + 14.0;
-            let label_end = label_x + galley.size().x + 16.0;
-            // The button sits in the middle; the label stays left of it, and
-            // gives way in a pane too narrow for both.
-            let centred = bar_rect.center().x - BUTTON.x / 2.0;
-            let label_fits = label_end.max(centred) + BUTTON.x <= bar_rect.max.x - 12.0;
-            let x = if label_fits {
-                label_end.max(centred)
-            } else {
-                centred.max(bar_rect.min.x + 6.0)
-            };
-            if label_fits {
-                painter.galley(
-                    egui::pos2(label_x, mid - galley.size().y / 2.0),
-                    galley,
+            if let Some(at) = panel.label {
+                painter.text(
+                    at,
+                    Align2::CENTER_TOP,
+                    label_text(agent),
+                    LABEL_FONT,
                     chrome.dim,
                 );
             }
-            let at = Rect::from_min_size(egui::pos2(x, mid - BUTTON.y / 2.0), BUTTON);
+            let at = panel.button;
             let response = ui
                 .interact(at, ui.auto_id_with("park-resume"), Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -435,13 +500,16 @@ fn show_in(
                 ),
                 StrokeKind::Inside,
             );
-            painter.text(
-                at.center(),
-                Align2::CENTER_CENTER,
-                "resume session",
-                FontId::monospace(12.0),
-                chrome.fg,
-            );
+            let words = |text: &str| {
+                painter.layout_no_wrap(text.to_owned(), FontId::monospace(12.0), chrome.fg)
+            };
+            let mut text = words("resume session");
+            if text.size().x > at.width() - 8.0 {
+                text = words("resume");
+            }
+            painter
+                .with_clip_rect(at.intersect(painter.clip_rect()))
+                .galley(at.center() - text.size() / 2.0, text, chrome.fg);
             // Enter resumes: a focused button clicks on it.
             if focus_button
                 && !ui.ctx().text_edit_focused()
@@ -449,26 +517,132 @@ fn show_in(
             {
                 response.request_focus();
             }
-            resume = response.clicked();
+            response.clicked()
         }
         Bar::Resuming => {
-            ui.scope_builder(
-                UiBuilder::new().max_rect(bar_rect.shrink2(Vec2::new(12.0, 6.0))),
-                |ui| {
-                    ui.horizontal_centered(|ui| {
-                        ui.add(egui::Spinner::new().size(14.0).color(chrome.dim));
-                        ui.label(egui::RichText::new("resuming…").color(chrome.dim));
-                    });
-                },
-            );
+            const SPINNER: f32 = 14.0;
+            const GAP: f32 = 8.0;
+            let text = painter.layout_no_wrap("resuming…".to_owned(), LABEL_FONT, chrome.dim);
+            let c = panel.ground.center();
+            let whole = SPINNER + GAP + text.size().x;
+            // The spinner alone, where the word has no room.
+            let worded = whole <= panel.ground.width() - 8.0;
+            let left = c.x - if worded { whole } else { SPINNER } / 2.0;
+            let spinner =
+                Rect::from_min_size(egui::pos2(left, c.y - SPINNER / 2.0), Vec2::splat(SPINNER));
+            egui::Spinner::new().color(chrome.dim).paint_at(ui, spinner);
+            if worded {
+                let at = egui::pos2(spinner.max.x + GAP, c.y - text.size().y / 2.0);
+                painter.galley(at, text, chrome.dim);
+            }
+            false
         }
     }
-    resume
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_frame::RunFrame;
+
+    const AREA: Rect = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(700.0, 500.0));
+    const LABEL: Vec2 = Vec2::new(170.0, 15.0);
+
+    /// One frame of a parked tab's panel over a screen that takes clicks,
+    /// with `events` coming in: whether the button was pressed, and whether
+    /// the screen was clicked.
+    fn frame(ctx: &egui::Context, events: Vec<egui::Event>) -> (bool, bool) {
+        let input = egui::RawInput {
+            screen_rect: Some(AREA),
+            events,
+            ..Default::default()
+        };
+        let chrome = Chrome::from_theme(&giverny_term::render::theme::Theme::monet_dark());
+        let mut got = (false, false);
+        ctx.run_frame(input, |ui| {
+            let id = ui.scope_id().with("screen");
+            let screen = ui.interact(AREA, id, Sense::CLICK | Sense::DRAG);
+            let painter = ui.painter_at(AREA);
+            let bar = Bar::Parked {
+                agent: "Claude",
+                focus_button: true,
+            };
+            let panel = place_panel(AREA, LABEL);
+            let resume = show_panel(ui, &painter, &panel, 1.0, &chrome, bar);
+            got = (resume, screen.clicked());
+        });
+        got
+    }
+
+    #[test]
+    fn a_click_on_the_panel_never_reaches_the_screen_under_it() {
+        let p = place_panel(AREA, LABEL);
+        for (at, want) in [
+            (p.button.center(), (true, false)),
+            // On the panel, beside its label.
+            (
+                p.ground.left_bottom() + Vec2::new(4.0, -4.0),
+                (false, false),
+            ),
+            (p.ground.left_center() - Vec2::new(9.0, 0.0), (false, true)),
+            (AREA.center_bottom() - Vec2::new(0.0, 20.0), (false, true)),
+        ] {
+            let ctx = egui::Context::default();
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(&ctx, vec![egui::Event::PointerMoved(at)]);
+            assert_eq!(frame(&ctx, vec![button(true)]), (false, false));
+            assert_eq!(frame(&ctx, vec![button(false)]), want, "at {at}");
+        }
+    }
+
+    #[test]
+    fn enter_resumes() {
+        let ctx = egui::Context::default();
+        frame(&ctx, vec![]);
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(frame(&ctx, vec![enter]), (true, false));
+    }
+
+    #[test]
+    fn the_panel_sits_in_the_middle_and_its_label_gives_way() {
+        let p = place_panel(AREA, LABEL);
+        assert!((p.ground.center() - AREA.center()).length() < 1.0);
+        let label = p.label.expect("room for the label");
+        assert!(p.ground.contains_rect(Rect::from_min_size(
+            label - Vec2::new(LABEL.x / 2.0, 0.0),
+            LABEL
+        )));
+        // Too narrow for it, or too low: the button alone, as big as ever.
+        for size in [Vec2::new(230.0, 500.0), Vec2::new(700.0, 70.0)] {
+            let area = Rect::from_min_size(egui::pos2(300.0, 40.0), size);
+            let p = place_panel(area, LABEL);
+            assert_eq!(p.label, None);
+            assert_eq!(p.button.size(), BUTTON);
+            assert!((p.button.center() - area.center()).length() < 1.0);
+        }
+    }
+
+    #[test]
+    fn the_button_stays_inside_the_smallest_pane() {
+        for (w, h) in [(150.0, 300.0), (40.0, 200.0), (300.0, 24.0)] {
+            let area = Rect::from_min_size(egui::pos2(300.0, 7.0), Vec2::new(w, h));
+            let p = place_panel(area, LABEL);
+            assert!(area.contains_rect(p.ground), "{w}x{h}: {p:?}");
+            assert!(p.ground.contains_rect(p.button), "{w}x{h}: {p:?}");
+            assert!(p.button.is_positive(), "{w}x{h}: {p:?}");
+        }
+    }
 
     #[test]
     fn a_launch_flag_resume_drops_keeps_the_tab_from_parking_by_itself() {

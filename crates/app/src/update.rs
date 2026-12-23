@@ -165,8 +165,11 @@ fn available_from(latest: &str) -> Option<Available> {
 /// here is the update having landed — the moment there is something a restart
 /// would pick up. Watching the file beats reading the installer's output,
 /// which is a terminal's worth of text in whatever shell the user runs.
+///
+/// By `running_exe`, not `current_exe`: once the file is replaced, Linux names
+/// the running one `<path> (deleted)`, where there is nothing to look at.
 pub fn binary_mtime() -> Option<std::time::SystemTime> {
-    std::fs::metadata(std::env::current_exe().ok()?)
+    std::fs::metadata(giverny_claude::hooks::running_exe()?)
         .and_then(|m| m.modified())
         .ok()
 }
@@ -208,6 +211,48 @@ mod tests {
     #[test]
     fn the_running_binary_has_a_timestamp() {
         assert!(binary_mtime().is_some());
+    }
+
+    /// The installer renames the new binary over the running one. The new file
+    /// has to be seen from inside the old process, so this test runs a copy of
+    /// itself that replaces its own file.
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_binary_is_noticed_by_the_process_running_it() {
+        const CHILD: &str = "GIVERNY_TEST_REPLACE_SELF";
+        if std::env::var_os(CHILD).is_some() {
+            let exe = std::env::current_exe().unwrap();
+            let before = binary_mtime().expect("a timestamp to start from");
+            let new = exe.with_extension("new");
+            std::fs::write(&new, "new version").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&new)
+                .unwrap()
+                .set_modified(before + Duration::from_secs(60))
+                .unwrap();
+            std::fs::rename(&new, &exe).unwrap();
+            let after = binary_mtime().expect("the new file is found");
+            assert_ne!(before, after);
+            return;
+        }
+        // Beside the test binary, so a hard link can stand in for a copy.
+        let me = std::env::current_exe().unwrap();
+        let copy = me.with_file_name(format!("giverny-replace-self-{}", std::process::id()));
+        let _ = std::fs::remove_file(&copy);
+        std::fs::hard_link(&me, &copy).unwrap();
+        let out = std::process::Command::new(&copy)
+            .args([
+                "--exact",
+                "update::tests::a_replaced_binary_is_noticed_by_the_process_running_it",
+            ])
+            .env(CHILD, "1")
+            .output();
+        let _ = std::fs::remove_file(&copy);
+        let out = out.unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "{text}");
     }
 
     /// What ita hit: a Windows Giverny opens WSL tabs, and the update button

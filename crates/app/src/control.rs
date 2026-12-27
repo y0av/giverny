@@ -7,7 +7,7 @@
 //! Connections are served on their own threads, straight from each terminal,
 //! so they work while the window is hidden or the screen locked. What only
 //! the app knows (titles, agent states) it publishes with [`Control::publish`];
-//! what only the app can do (start a parked tab) it takes from
+//! what only the app can do (start or park one) it takes from
 //! [`Control::requests`].
 
 use std::collections::HashMap;
@@ -66,6 +66,8 @@ type Shared = Arc<parking_lot::Mutex<Board>>;
 pub enum Request {
     /// Start a parked or not yet started tab.
     Start(u64),
+    /// Close an idle agent's terminal, keeping its conversation to resume.
+    Park(u64),
 }
 
 pub struct Control {
@@ -235,6 +237,9 @@ enum Op {
     Start {
         tab: u64,
     },
+    Park {
+        tab: u64,
+    },
 }
 
 /// What a connection asked to be pushed.
@@ -357,6 +362,20 @@ impl Connection {
             }
             Op::Start { tab } => {
                 let _ = self.requests.send(Request::Start(tab));
+                (self.wake)();
+                Ok(Value::Null)
+            }
+            Op::Park { tab } => {
+                let parkable = self.board.lock().tabs["tabs"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|t| t["id"] == tab && t["parkable"] == true);
+                if !parkable {
+                    return Err(format!("tab {tab} has no agent at rest to park"));
+                }
+                // Checked again there: it may have started work since.
+                let _ = self.requests.send(Request::Park(tab));
                 (self.wake)();
                 Ok(Value::Null)
             }
@@ -610,6 +629,15 @@ mod tests {
 
         client.call(r#"{"op":"start","tab":3}"#);
         assert_eq!(control.requests(), [Request::Start(3)]);
+
+        control.publish(
+            json!({"tabs": [{"id": 3, "parkable": true}, {"id": 4, "parkable": false}]}),
+            HashMap::new(),
+        );
+        assert_eq!(client.call(r#"{"op":"park","tab":3}"#)["ok"], true);
+        assert_eq!(client.call(r#"{"op":"park","tab":4}"#)["ok"], false);
+        assert_eq!(client.call(r#"{"op":"park","tab":5}"#)["ok"], false);
+        assert_eq!(control.requests(), [Request::Park(3)]);
 
         drop(control);
         assert!(!path.exists());

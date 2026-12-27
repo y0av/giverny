@@ -7,7 +7,8 @@
   and an update installed by hand in any tab shows the restart button.
 - **A control socket for your own scripts, off by default.** With
   `control.socket = true`, programs you run can list tabs, read screens and
-  type into them over a local socket only your user can open. Experimental;
+  type into them over a local socket only your user can open. They can also
+  read each account's usage, and park and resume agents. Experimental;
   see [the protocol](docs/control-socket.md).
 
 ## v1.10.0 — 2026-12-22

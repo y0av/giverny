@@ -37,12 +37,13 @@ One JSON object per line, both ways. A request has an `op` and may have an `id`,
 | `input` | `tab`, `text`, `submit` | Types one line, or pastes several. `submit` presses Enter after it. Escape bytes are dropped. |
 | `keys` | `tab`, `keys` | Presses keys: `"escape"`, `"ctrl+c"`, `"shift+tab"`, `"up"`, `"1"`. |
 | `start` | `tab` | Starts a parked tab: the shell, and its conversation if it had one. |
+| `park` | `tab` | Parks a tab whose agent is at rest: its terminal closes, and `start` resumes the conversation. |
 
 Events have no `id`: `{"event":"tabs","data":…}` and `{"event":"screen","data":…}`.
 
 A **screen** is `tab`, `cols`, `rows`, `history` (how many of the lines are scrollback), `alt_screen`, `cursor` (line index and column, or null when hidden) and `lines`, one string per row with colours and styles as SGR sequences.
 
-The **tabs** document has `categories` (`id`, `name`, `color`), `active`, `theme` (`name`, `bg`, `fg`, `cursor`, 16 `ansi` colours) and `tabs`, in rail order:
+The **tabs** document has `categories` (`id`, `name`, `color`), `active`, `accounts`, `theme` (`name`, `bg`, `fg`, `cursor`, 16 `ansi` colours) and `tabs`, in rail order:
 
 | Field | |
 |---|---|
@@ -52,6 +53,9 @@ The **tabs** document has `categories` (`id`, `name`, `color`), `active`, `theme
 | `agent` | Null, or `kind` (`claude`, `codex`), `session` and `home`, its account directory (null for the default). |
 | `state` | `none`, `idle`, `busy`, `needs_you` or `done`. |
 | `unseen` | Something finished there that you have not looked at. |
+| `parkable` | An agent at rest that `park` can close. |
+
+Its `accounts` are the rail's usage meters: `agent`, `name`, `stale` (no reading in the last 30 minutes) and `windows`, each a `label`, the `percent` used, `critical` and `resets_at` in Unix seconds, or null.
 
 Try it:
 

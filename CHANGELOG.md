@@ -5,6 +5,10 @@
 - **Updating on Linux finishes.** Once the new version was installed, the
   rail went back to "update" instead of restarting into it. It now restarts,
   and an update installed by hand in any tab shows the restart button.
+- **A control socket for your own scripts, off by default.** With
+  `control.socket = true`, programs you run can list tabs, read screens and
+  type into them over a local socket only your user can open. Experimental;
+  see [the protocol](docs/control-socket.md).
 
 ## v1.10.0 — 2026-12-22
 

@@ -60,6 +60,8 @@ Giverny itself never contacts Anthropic or OpenAI and never reads credential fil
 
 Hook installation shows what it adds, keeps your existing hooks and writes a `.giverny-bak` backup. Pasted text is stripped of escape bytes, and the in-band control channel is nonce-authenticated so terminal output can't fake agent states. Details in [Claude Code integration](docs/claude-integration.md) and [Codex integration](docs/codex-integration.md).
 
+An optional [control socket](docs/control-socket.md) lets your own scripts read and type into tabs. It is off by default, local to your user, and never on the network.
+
 ## Keys
 
 | Chord | Action |

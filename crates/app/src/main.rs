@@ -5,6 +5,8 @@ mod capture;
 mod chrome;
 mod claude_watch;
 mod codex_watch;
+#[cfg(unix)]
+mod control;
 mod desktop;
 mod icon;
 mod ime;
@@ -1347,6 +1349,13 @@ pub struct App {
     /// The config could not be parsed at startup, so the accounts were not
     /// set up from it; the first reload that parses does that.
     accounts_unset: bool,
+    /// The control socket, while `control.socket` is on.
+    #[cfg(unix)]
+    control: Option<control::Control>,
+    /// When the window last drew: while it cannot (minimised, the screen
+    /// locked), [`eframe::App::logic`] keeps the control socket current.
+    #[cfg(unix)]
+    last_drawn: Instant,
 }
 
 /// Automated per-tab injections. All stand down once the user has typed.
@@ -1883,7 +1892,13 @@ impl App {
             cfg,
             last_cfg_check: Instant::now(),
             accounts_unset: !config_read,
+            #[cfg(unix)]
+            control: None,
+            #[cfg(unix)]
+            last_drawn: Instant::now(),
         };
+        #[cfg(unix)]
+        app.follow_control_setting(&cc.egui_ctx);
         if let Some(z) = zoom {
             cc.egui_ctx.set_zoom_factor(z);
             app.layout.zoom = Some(z);
@@ -3368,6 +3383,8 @@ impl App {
             self.codex.configure(&cfg.codex);
         }
         self.cfg = cfg;
+        #[cfg(unix)]
+        self.follow_control_setting(ctx);
         tracing::info!("config reloaded");
     }
 
@@ -4520,15 +4537,7 @@ impl App {
             self.ws.tab(tab).is_some_and(|t| t.exited),
             walking,
         ) {
-            let preseed = state::load_snapshot(&self.paths, tab)
-                .map(|dump| format!("{dump}\x1b[0m\x1b[2m── restored ──\x1b[0m\r\n\r\n"));
-            self.spawn_session(ctx, tab, preseed);
-            // A full-screen app worth starting again; with resuming off, a
-            // conversation it had is not resumed.
-            if self.cfg.behavior.resume != config::Resume::Off {
-                self.queue_resume(tab, ctx);
-            }
-            self.queue_app_restore(tab);
+            self.start_tab(ctx, tab);
         }
 
         if let Some(rt) = self.rt.get_mut(&tab) {
@@ -4723,6 +4732,264 @@ impl App {
             }
         }
         grid_rect
+    }
+
+    /// Agent awareness: hooks, registry and usage, and what follows from a
+    /// state that changed.
+    fn watch_agents(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        // Claude awareness: hooks + registry + usage.
+        let shell_pids: HashMap<TabId, u32> = self
+            .rt
+            .iter()
+            .filter_map(|(&id, rt)| {
+                rt.session
+                    .as_ref()
+                    .and_then(|s| s.child_pid)
+                    .map(|p| (id, p))
+            })
+            .collect();
+        let titles: HashMap<TabId, String> = self
+            .ws
+            .tabs
+            .iter()
+            .map(|t| (t.id, t.display_title(&self.cfg.titles)))
+            .collect();
+        // Typing in a tab counts as attending to it: declining a permission
+        // prompt (Escape) emits no hook, so nothing else would clear the flag.
+        for (&id, rt) in &self.rt {
+            let Some(session) = &rt.session else { continue };
+            let seq = session.input_seq();
+            if self
+                .input_seen
+                .insert(id, seq)
+                .is_some_and(|prev| prev != seq)
+            {
+                self.claude.mark_attended(id);
+                self.codex.attended(id);
+                self.codex.pending_restore.remove(&id);
+                self.codex.restoring.remove(&id);
+                self.unseen_done.remove(&id);
+            }
+        }
+
+        let shown = self.ws.visible();
+        let effects = self.claude.tick(&shell_pids, shown.clone(), &titles);
+        for msg in effects.codex {
+            let Some(id) = claude_watch::ClaudeWatch::tab_id_of(&msg) else {
+                continue;
+            };
+            let Some(tab) = self.ws.tab(id) else { continue };
+            match msg.hook_event() {
+                Some("SessionEnd")
+                    if self
+                        .park
+                        .end_is_quiet(id, self.rt.contains_key(&id), Instant::now()) =>
+                {
+                    continue;
+                }
+                Some("SessionStart") => self.park.agent_started(id, Instant::now()),
+                _ => {}
+            }
+            let distro = msg.wsl_distro.clone().or_else(|| tab.wsl_distro.clone());
+            let before = self.codex.state_of(id);
+            if let Some(captured) = self.codex.handle(&msg, id, distro, shown.contains(&id))
+                && let Some(tab) = self.ws.tab_mut(id)
+            {
+                tab.agent_session = captured;
+                tab.claude_session = None;
+                self.claude.tabs.remove(&id);
+                self.state_dirty = true;
+            }
+            let after = self.codex.state_of(id);
+            if self.cfg.behavior.notifications
+                && !shown.contains(&id)
+                && after != before
+                && matches!(
+                    after,
+                    giverny_core::agent::AgentState::NeedsYou
+                        | giverny_core::agent::AgentState::DoneUnseen
+                )
+            {
+                let summary = if after == giverny_core::agent::AgentState::NeedsYou {
+                    "Codex needs you"
+                } else {
+                    "Codex finished"
+                };
+                desktop_notify(summary.into(), titles.get(&id).cloned().unwrap_or_default());
+            }
+        }
+        for &id in &shown {
+            if self.codex.state_of(id) == giverny_core::agent::AgentState::DoneUnseen {
+                self.codex.attended(id);
+            }
+        }
+        self.show_attention(ctx, frame);
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+        // Not while coming forward, which maps the window again anyway: the
+        // request waits for the next frame rather than being taken and lost.
+        if self.coming_forward.is_none()
+            && self
+                .wslg_watchdog
+                .as_ref()
+                .is_some_and(wslg_watchdog::Handle::take_remap)
+        {
+            self.coming_forward = Some(ComingForward::quiet());
+        }
+        #[cfg(unix)]
+        self.come_forward(ctx);
+        self.watch_for_limits();
+        self.note_unseen_turns();
+        let now = Instant::now();
+        for (id, session, config_dir) in effects.captured {
+            // A parked tab's agent ending is the park, not the conversation:
+            // the tab keeps it, to resume.
+            if session.is_none() && self.park.end_is_quiet(id, self.rt.contains_key(&id), now) {
+                continue;
+            }
+            if session.is_some() {
+                self.park.agent_started(id, now);
+            }
+            if let Some(tab) = self.ws.tab_mut(id) {
+                if session.is_some() {
+                    tab.agent_session = None;
+                    self.codex.tabs.remove(&id);
+                }
+                tab.claude_session = session;
+                if config_dir.is_some() {
+                    tab.claude_config_dir = config_dir;
+                }
+                self.state_dirty = true;
+            }
+        }
+        for (summary, body) in effects.notify {
+            desktop_notify(summary, body);
+        }
+    }
+
+    /// Open or close the control socket to match the config.
+    #[cfg(unix)]
+    fn follow_control_setting(&mut self, ctx: &egui::Context) {
+        if !self.cfg.control.socket {
+            self.control = None;
+        } else if self.control.is_none() {
+            let wake = ctx.clone();
+            match control::Control::start(control::socket_path(), move || wake.request_repaint()) {
+                Ok(control) => self.control = Some(control),
+                Err(err) => tracing::error!("control socket: {err:#}"),
+            }
+        }
+    }
+
+    /// Do what the control socket's clients asked of the app, and tell them
+    /// how the tabs stand.
+    #[cfg(unix)]
+    fn serve_control(&mut self, ctx: &egui::Context) {
+        let Some(control) = &self.control else { return };
+        for request in control.requests() {
+            let control::Request::Start(tab) = request;
+            self.start_tab(ctx, TabId(tab));
+        }
+        let Some(control) = &self.control else { return };
+        let sessions = self
+            .rt
+            .iter()
+            .filter(|(id, _)| self.ws.tab(**id).is_some_and(|t| !t.exited))
+            .filter_map(|(id, rt)| Some((id.0, rt.session.as_ref()?.handle())))
+            .collect();
+        control.publish(self.control_tabs(), sessions);
+    }
+
+    /// The control socket's `tabs` document (docs/control-socket.md).
+    #[cfg(unix)]
+    fn control_tabs(&self) -> serde_json::Value {
+        use giverny_core::agent::{AgentKind, AgentState};
+        use serde_json::json;
+        let hex = |c: Color32| format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b());
+        let theme = &self.shared.theme;
+        let tabs: Vec<_> = self
+            .ws
+            .tabs
+            .iter()
+            .map(|t| {
+                let agent = match (&t.agent_session, &t.claude_session) {
+                    (Some(s), _) => Some(json!({
+                        "kind": match s.provider {
+                            AgentKind::Claude => "claude",
+                            AgentKind::Codex => "codex",
+                        },
+                        "session": s.id,
+                        "home": s.home,
+                    })),
+                    (None, Some(id)) => Some(json!({
+                        "kind": "claude",
+                        "session": id,
+                        "home": t.claude_config_dir,
+                    })),
+                    (None, None) => None,
+                };
+                json!({
+                    "id": t.id.0,
+                    "category": t.category.0,
+                    "group": t.group.map(|g| g.0),
+                    "title": t.display_title(&self.cfg.titles),
+                    "cwd": t.cwd,
+                    "branch": t.git_branch,
+                    "status": if t.exited {
+                        "exited"
+                    } else if self.rt.get(&t.id).is_some_and(|rt| rt.session.is_some()) {
+                        "running"
+                    } else {
+                        "parked"
+                    },
+                    "agent": agent,
+                    "state": match self.agent_state(t.id) {
+                        AgentState::None => "none",
+                        AgentState::Idle => "idle",
+                        AgentState::Busy => "busy",
+                        AgentState::NeedsYou => "needs_you",
+                        AgentState::DoneUnseen => "done",
+                    },
+                    "unseen": self.unseen_done.contains(&t.id),
+                })
+            })
+            .collect();
+        json!({
+            "categories": self.ws.categories.iter().map(|c| json!({
+                "id": c.id.0,
+                "name": c.name,
+                "color": hex(self.rail_chrome.category(c.color_index)),
+            })).collect::<Vec<_>>(),
+            "tabs": tabs,
+            "active": self.ws.active.map(|t| t.0),
+            "theme": {
+                "name": self.cfg.theme.name,
+                "bg": hex(theme.bg),
+                "fg": hex(theme.fg),
+                "cursor": hex(theme.cursor),
+                "ansi": (0..16u8).map(|i| hex(theme.indexed(i))).collect::<Vec<_>>(),
+            },
+        })
+    }
+
+    /// Start a tab that is not running, as showing it would: a parked agent
+    /// resumes its conversation, a shell comes back with its scrollback.
+    fn start_tab(&mut self, ctx: &egui::Context, tab: TabId) {
+        if self.rt.contains_key(&tab) || self.ws.tab(tab).is_none_or(|t| t.exited) {
+            return;
+        }
+        if self.parked_agent(tab).is_some() {
+            self.resume_parked(ctx, tab, true);
+            return;
+        }
+        let preseed = state::load_snapshot(&self.paths, tab)
+            .map(|dump| format!("{dump}\x1b[0m\x1b[2m── restored ──\x1b[0m\r\n\r\n"));
+        self.spawn_session(ctx, tab, preseed);
+        // A full-screen app worth starting again; with resuming off, a
+        // conversation it had is not resumed.
+        if self.cfg.behavior.resume != config::Resume::Off {
+            self.queue_resume(tab, ctx);
+        }
+        self.queue_app_restore(tab);
     }
 
     /// One window's frame: titlebar, rail, terminals, overlays, and the
@@ -5310,6 +5577,24 @@ impl eframe::App for App {
         ime::drop_idle_preedits(&mut raw_input.events, &mut self.ime_composing);
     }
 
+    /// Runs before each frame, and alone while the window is not shown: a
+    /// compositor stops asking for frames when it is minimised or the screen
+    /// is locked. Someone at the control socket still needs agent states to
+    /// move and parked tabs to start then.
+    #[cfg(unix)]
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // Longer than the heartbeat of a window that is drawing.
+        if self.control.is_none() || self.last_drawn.elapsed() < Duration::from_millis(1500) {
+            return;
+        }
+        self.drain_events();
+        self.periodic_refresh(ctx);
+        self.process_pending(ctx);
+        self.watch_agents(ctx, frame);
+        self.serve_control(ctx);
+        ctx.request_repaint_after(Duration::from_millis(500));
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         count_frame(ui.ctx());
         // Documentation capture (GIVERNY_CAPTURE); no-op otherwise.
@@ -5343,133 +5628,7 @@ impl eframe::App for App {
         self.deliver_pasted_images();
         self.process_pending(&ctx);
 
-        // Claude awareness: hooks + registry + usage.
-        let shell_pids: HashMap<TabId, u32> = self
-            .rt
-            .iter()
-            .filter_map(|(&id, rt)| {
-                rt.session
-                    .as_ref()
-                    .and_then(|s| s.child_pid)
-                    .map(|p| (id, p))
-            })
-            .collect();
-        let titles: HashMap<TabId, String> = self
-            .ws
-            .tabs
-            .iter()
-            .map(|t| (t.id, t.display_title(&self.cfg.titles)))
-            .collect();
-        // Typing in a tab counts as attending to it: declining a permission
-        // prompt (Escape) emits no hook, so nothing else would clear the flag.
-        for (&id, rt) in &self.rt {
-            let Some(session) = &rt.session else { continue };
-            let seq = session.input_seq();
-            if self
-                .input_seen
-                .insert(id, seq)
-                .is_some_and(|prev| prev != seq)
-            {
-                self.claude.mark_attended(id);
-                self.codex.attended(id);
-                self.codex.pending_restore.remove(&id);
-                self.codex.restoring.remove(&id);
-                self.unseen_done.remove(&id);
-            }
-        }
-
-        let shown = self.ws.visible();
-        let effects = self.claude.tick(&shell_pids, shown.clone(), &titles);
-        for msg in effects.codex {
-            let Some(id) = claude_watch::ClaudeWatch::tab_id_of(&msg) else {
-                continue;
-            };
-            let Some(tab) = self.ws.tab(id) else { continue };
-            match msg.hook_event() {
-                Some("SessionEnd")
-                    if self
-                        .park
-                        .end_is_quiet(id, self.rt.contains_key(&id), Instant::now()) =>
-                {
-                    continue;
-                }
-                Some("SessionStart") => self.park.agent_started(id, Instant::now()),
-                _ => {}
-            }
-            let distro = msg.wsl_distro.clone().or_else(|| tab.wsl_distro.clone());
-            let before = self.codex.state_of(id);
-            if let Some(captured) = self.codex.handle(&msg, id, distro, shown.contains(&id))
-                && let Some(tab) = self.ws.tab_mut(id)
-            {
-                tab.agent_session = captured;
-                tab.claude_session = None;
-                self.claude.tabs.remove(&id);
-                self.state_dirty = true;
-            }
-            let after = self.codex.state_of(id);
-            if self.cfg.behavior.notifications
-                && !shown.contains(&id)
-                && after != before
-                && matches!(
-                    after,
-                    giverny_core::agent::AgentState::NeedsYou
-                        | giverny_core::agent::AgentState::DoneUnseen
-                )
-            {
-                let summary = if after == giverny_core::agent::AgentState::NeedsYou {
-                    "Codex needs you"
-                } else {
-                    "Codex finished"
-                };
-                desktop_notify(summary.into(), titles.get(&id).cloned().unwrap_or_default());
-            }
-        }
-        for &id in &shown {
-            if self.codex.state_of(id) == giverny_core::agent::AgentState::DoneUnseen {
-                self.codex.attended(id);
-            }
-        }
-        self.show_attention(&ctx, frame);
-        #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
-        // Not while coming forward, which maps the window again anyway: the
-        // request waits for the next frame rather than being taken and lost.
-        if self.coming_forward.is_none()
-            && self
-                .wslg_watchdog
-                .as_ref()
-                .is_some_and(wslg_watchdog::Handle::take_remap)
-        {
-            self.coming_forward = Some(ComingForward::quiet());
-        }
-        #[cfg(unix)]
-        self.come_forward(&ctx);
-        self.watch_for_limits();
-        self.note_unseen_turns();
-        let now = Instant::now();
-        for (id, session, config_dir) in effects.captured {
-            // A parked tab's agent ending is the park, not the conversation:
-            // the tab keeps it, to resume.
-            if session.is_none() && self.park.end_is_quiet(id, self.rt.contains_key(&id), now) {
-                continue;
-            }
-            if session.is_some() {
-                self.park.agent_started(id, now);
-            }
-            if let Some(tab) = self.ws.tab_mut(id) {
-                if session.is_some() {
-                    tab.agent_session = None;
-                    self.codex.tabs.remove(&id);
-                }
-                tab.claude_session = session;
-                if config_dir.is_some() {
-                    tab.claude_config_dir = config_dir;
-                }
-                self.state_dirty = true;
-            }
-        }
-        for (summary, body) in effects.notify {
-            desktop_notify(summary, body);
-        }
+        self.watch_agents(&ctx, frame);
         // Heartbeat: egui only repaints on demand, so without this the
         // registry scan (and therefore state transitions for tabs whose
         // output isn't waking the UI) would stall while the window idles.
@@ -5484,6 +5643,12 @@ impl eframe::App for App {
             giverny_term::pace::until_next_tick(true, ctx.input(|i| i.predicted_dt))
                 + Duration::from_millis(500),
         );
+
+        #[cfg(unix)]
+        {
+            self.last_drawn = Instant::now();
+            self.serve_control(&ctx);
+        }
 
         self.walk_held = None;
         self.window_ui(ui);
@@ -5813,6 +5978,14 @@ fn doctor() {
                 Some(pid) => format!("listening: Giverny pid {pid} (hooks deliver live)"),
                 None if holder.is_some() => "listening (hooks deliver live)".to_string(),
                 None => "nobody listening (events spool to disk)".to_string(),
+            }
+        );
+        println!(
+            "control      {}",
+            if control::listening(&control::socket_path()) {
+                format!("listening on {}", control::socket_path().display())
+            } else {
+                "off (control.socket)".to_string()
             }
         );
         // One Giverny per socket: whoever has it gets every hook.

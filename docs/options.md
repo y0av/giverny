@@ -28,6 +28,7 @@ Everything in `~/.config/giverny/config.toml`, and everything in the settings sc
 | `behavior.windows_shell` | `"auto"` | Which shell a new tab opens on Windows. One of: auto, wsl, powershell, cmd. |
 | `behavior.restore_apps` | 26 programs | Full-screen programs a restored tab may start again by itself. |
 | `behavior.extra_profile_dirs` | `[]` | Account directories kept somewhere Giverny would not find on its own. Takes effect on restart. |
+| `control.socket` | `false` | Let scripts and tools you run list tabs, read screens and type into them, over a local socket (Linux, macOS). |
 | `codex.enabled` | `true` | Show detected Codex accounts and usage automatically. Turn off to disable integration. |
 | `codex.executable` | `"codex"` | Executable name or explicit path. Searched on PATH and common install folders; a missing path falls back to that search. |
 | `codex.home` | `""` | Empty uses CODEX_HOME, then the default .codex directory. |

@@ -18,6 +18,15 @@ pub struct Config {
     pub claude: ClaudeConfig,
     pub codex: CodexConfig,
     pub update: UpdateConfig,
+    pub control: ControlConfig,
+}
+
+/// The local control socket (docs/control-socket.md).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ControlConfig {
+    /// Listen for scripts and external tools. Off means no socket at all.
+    pub socket: bool,
 }
 
 /// Automatically discovered Codex integration. Authentication stays in Codex.

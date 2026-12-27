@@ -5031,6 +5031,26 @@ impl App {
         codex.chain(claude).collect()
     }
 
+    /// A close asked for through the window and one asked for with a signal
+    /// end the same way, but only the first arrives as an event. Both are
+    /// written down here: the state file's clean-shutdown marker is only true
+    /// if one of them happened.
+    fn close_if_asked(&mut self, ctx: &egui::Context) {
+        if self.closing
+            || !(self.terminating.load(Ordering::Relaxed)
+                || ctx.input(|i| i.viewport().close_requested()))
+        {
+            return;
+        }
+        self.closing = true;
+        // Save now rather than leaving it to the drop. A signal at logout
+        // races the compositor going away, and a frame that never finishes
+        // writes nothing.
+        self.persist_all();
+        self.paste_image.clean_up();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
     /// Start a tab that is not running, as showing it would: a parked agent
     /// resumes its conversation, a shell comes back with its scrollback.
     fn start_tab(&mut self, ctx: &egui::Context, tab: TabId) {
@@ -5643,6 +5663,9 @@ impl eframe::App for App {
     /// move and parked tabs to start then.
     #[cfg(unix)]
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // Behind a locked screen there is no frame to notice it in, and a
+        // logout or shutdown from there would kill the app unsaved.
+        self.close_if_asked(ctx);
         // Longer than the heartbeat of a window that is drawing.
         if self.control.is_none() || self.last_drawn.elapsed() < Duration::from_millis(1500) {
             return;
@@ -5667,22 +5690,7 @@ impl eframe::App for App {
         self.drain_events();
 
         let ctx = ui.ctx().clone();
-        // A close asked for through the window and one asked for with a
-        // signal end the same way, but only the first arrives as an event.
-        // Both are written down here: the state file's clean-shutdown marker
-        // is only true if one of them happened.
-        if !self.closing
-            && (self.terminating.load(Ordering::Relaxed)
-                || ctx.input(|i| i.viewport().close_requested()))
-        {
-            self.closing = true;
-            // Save now rather than leaving it to the drop. A signal at logout
-            // races the compositor going away, and a frame that never
-            // finishes writes nothing.
-            self.persist_all();
-            self.paste_image.clean_up();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
+        self.close_if_asked(&ctx);
         self.periodic_refresh(&ctx);
         self.handle_dropped_files(&ctx);
         self.deliver_pasted_images();

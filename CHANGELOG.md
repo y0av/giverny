@@ -5,6 +5,9 @@
 - **Updating on Linux finishes.** Once the new version was installed, the
   rail went back to "update" instead of restarting into it. It now restarts,
   and an update installed by hand in any tab shows the restart button.
+- **Shutting down from a locked screen saves your tabs.** Asked to quit while
+  the screen was locked, Giverny did nothing until it was unlocked, and was
+  killed with its last changes unsaved.
 - **A control socket for your own scripts, off by default.** With
   `control.socket = true`, programs you run can list tabs, read screens and
   type into them over a local socket only your user can open. They can also

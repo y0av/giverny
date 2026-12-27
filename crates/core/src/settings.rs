@@ -507,6 +507,20 @@ pub const SETTINGS: &[SettingDef] = &[
         kind: Kind::StringList { default: None },
     },
     SettingDef {
+        key: "control.socket",
+        label: "control socket",
+        section: Section::Terminal,
+        doc: "Let scripts and tools you run list tabs, read screens and type into them, over a local socket (Linux, macOS).",
+        note: &[
+            "Any program running as your user can then type into your terminals.",
+            "Off by default, and off means no socket at all. It is a file only",
+            "your user can open; Giverny never listens on the network.",
+            "Experimental: the protocol may change (docs/control-socket.md).",
+        ],
+        needs_restart: false,
+        kind: Kind::Bool { default: false },
+    },
+    SettingDef {
         key: "codex.enabled",
         label: "detect Codex automatically",
         section: Section::Codex,

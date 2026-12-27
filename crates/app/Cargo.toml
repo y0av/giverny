@@ -25,6 +25,7 @@ dirs.workspace = true
 notify-rust = "4.18.0"
 jiff.workspace = true
 crossbeam-channel.workspace = true
+parking_lot.workspace = true
 serde_json.workspace = true
 ureq = { version = "3.3.0", default-features = false, features = ["rustls"] }
 serde = { workspace = true, features = ["derive"] }
@@ -69,6 +70,8 @@ x11-dl = "2.21"
 # scrollback-and-state write that closing the window does.
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.4.4"
+# Who is at the other end of the control socket (src/control.rs).
+libc = "0.2.189"
 
 [build-dependencies]
 # Puts the icon inside the .exe, where Explorer and the taskbar look for it.

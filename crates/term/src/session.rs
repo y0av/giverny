@@ -38,7 +38,73 @@ pub struct TermSession {
     handle: Option<JoinHandle<(IoLoop<Pty, EventProxy>, State)>>,
 }
 
+/// A session as another thread may use it: read the screen, write input.
+/// Outlives the session harmlessly; writes then go nowhere.
+#[derive(Clone)]
+pub struct SessionHandle {
+    term: Arc<FairMutex<Term<EventProxy>>>,
+    shared: Arc<SharedTermState>,
+    user_input: Arc<AtomicBool>,
+    input_seq: Arc<AtomicU64>,
+    sender: LoopSender,
+}
+
+impl SessionHandle {
+    /// Changes whenever the screen may have ([`TermSession::snapshot_revision`]).
+    pub fn revision(&self) -> u64 {
+        self.shared.snapshot_revision.load(Ordering::Acquire)
+    }
+
+    pub fn mode(&self) -> TermMode {
+        *self.term.lock().mode()
+    }
+
+    /// Write what a person typed: it counts as their input, so automated
+    /// typing stands down, as for a key pressed in the window.
+    pub fn type_bytes(&self, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.user_input.store(true, Ordering::Release);
+        self.input_seq.fetch_add(1, Ordering::Release);
+        self.term.lock().scroll_display(Scroll::Bottom);
+        let _ = self.sender.send(Msg::Input(bytes.into()));
+    }
+
+    /// The live screen, with up to `history` rows above it.
+    pub fn screen(&self, history: usize) -> ScreenView {
+        let term = self.term.lock();
+        screen_view(&term, history)
+    }
+}
+
+/// A screen as data: one string per row, styles as SGR.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenView {
+    pub cols: usize,
+    pub rows: usize,
+    /// How many of `lines` are scrollback above the screen.
+    pub history: usize,
+    /// A fullscreen program is drawing: there is no scrollback.
+    pub alt_screen: bool,
+    /// The cursor's index in `lines` and its column, unless hidden.
+    pub cursor: Option<(usize, usize)>,
+    /// Trailing blanks and blank rows at the bottom are dropped.
+    pub lines: Vec<String>,
+}
+
 impl TermSession {
+    /// This session for another thread.
+    pub fn handle(&self) -> SessionHandle {
+        SessionHandle {
+            term: self.term.clone(),
+            shared: self.shared.clone(),
+            user_input: self.user_input.clone(),
+            input_seq: self.input_seq.clone(),
+            sender: self.sender.clone(),
+        }
+    }
+
     /// Spawn a tab. `preseed` is ANSI advanced into the terminal *before* the
     /// shell starts, verbatim: restored scrollback (from
     /// [`Self::snapshot_ansi`]) appears above the fresh prompt, colors intact,
@@ -498,47 +564,93 @@ fn blank_cell(cell: &alacritty_terminal::term::cell::Cell) -> bool {
             .intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT | Flags::INVERSE)
 }
 
+/// One past the last cell of `line` that shows anything.
+fn row_end(grid: &Grid, line: alacritty_terminal::index::Line) -> usize {
+    use alacritty_terminal::grid::Dimensions;
+    use alacritty_terminal::index::{Column, Point};
+    (0..grid.columns())
+        .rev()
+        .find(|&c| !blank_cell(&grid[Point::new(line, Column(c))]))
+        .map_or(0, |c| c + 1)
+}
+
+/// `line` with its styles as SGR, trailing blanks dropped, into `out`.
+fn push_row_ansi(grid: &Grid, line: alacritty_terminal::index::Line, out: &mut String) {
+    use alacritty_terminal::index::{Column, Point};
+    use alacritty_terminal::term::cell::Flags;
+    let mut style = SgrTracker::default();
+    for c in 0..row_end(grid, line) {
+        let cell = &grid[Point::new(line, Column(c))];
+        if cell
+            .flags
+            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+        {
+            continue;
+        }
+        style.emit_diff(out, cell.fg, cell.bg, cell.flags);
+        out.push(cell.c);
+        if let Some(extra) = cell.zerowidth() {
+            out.extend(extra.iter());
+        }
+    }
+    out.push_str("\x1b[0m");
+}
+
 /// [`TermSession::screen_ansi`] over a grid: the live screen, with the size
 /// it was drawn at as a header line (see [`crate::frozen::Saved::parse`]).
 fn screen_ansi(grid: &Grid) -> Option<String> {
     use alacritty_terminal::grid::Dimensions;
-    use alacritty_terminal::index::{Column, Line, Point};
-    use alacritty_terminal::term::cell::Flags;
+    use alacritty_terminal::index::Line;
 
     let cols = grid.columns();
     let rows = grid.screen_lines();
-    let row_end = |line: Line| {
-        (0..cols)
-            .rev()
-            .find(|&c| !blank_cell(&grid[Point::new(line, Column(c))]))
-            .map_or(0, |c| c + 1)
-    };
-    let last = (0..rows as i32).rev().find(|&l| row_end(Line(l)) > 0)?;
+    let last = (0..rows as i32)
+        .rev()
+        .find(|&l| row_end(grid, Line(l)) > 0)?;
     let mut out = String::with_capacity(cols * rows * 2);
     out.push_str(&crate::frozen::header(cols as u16, rows as u16));
     for l in 0..=last {
-        let line = Line(l);
-        let mut style = SgrTracker::default();
-        for c in 0..row_end(line) {
-            let cell = &grid[Point::new(line, Column(c))];
-            if cell
-                .flags
-                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-            {
-                continue;
-            }
-            style.emit_diff(&mut out, cell.fg, cell.bg, cell.flags);
-            out.push(cell.c);
-            if let Some(extra) = cell.zerowidth() {
-                out.extend(extra.iter());
-            }
-        }
-        out.push_str("\x1b[0m");
+        push_row_ansi(grid, Line(l), &mut out);
         if l < last {
             out.push_str("\r\n");
         }
     }
     Some(out)
+}
+
+/// [`SessionHandle::screen`] over a terminal.
+fn screen_view<T>(term: &Term<T>, history: usize) -> ScreenView {
+    use alacritty_terminal::grid::Dimensions;
+    use alacritty_terminal::index::Line;
+
+    let grid = term.grid();
+    let rows = grid.screen_lines();
+    let above = history.min(grid.history_size());
+    let cursor = term
+        .mode()
+        .contains(TermMode::SHOW_CURSOR)
+        .then_some(grid.cursor.point);
+    // Down to the last row with anything on it, the cursor included.
+    let last = (0..rows as i32)
+        .rev()
+        .find(|&l| row_end(grid, Line(l)) > 0)
+        .unwrap_or(-1)
+        .max(cursor.map_or(-1, |p| p.line.0));
+    let lines = (-(above as i32)..=last)
+        .map(|l| {
+            let mut row = String::new();
+            push_row_ansi(grid, Line(l), &mut row);
+            row
+        })
+        .collect();
+    ScreenView {
+        cols: grid.columns(),
+        rows,
+        history: above,
+        alt_screen: term.mode().contains(TermMode::ALT_SCREEN),
+        cursor: cursor.map(|p| ((p.line.0 + above as i32) as usize, p.column.0)),
+        lines,
+    }
 }
 
 /// A row's text as it reads, into `out`.
@@ -889,6 +1001,35 @@ mod tests {
         let mut parser: Processor = Processor::new();
         parser.advance(&mut term, bytes);
         term
+    }
+
+    #[test]
+    fn a_screen_view_has_the_rows_the_cursor_and_the_scrollback_asked_for() {
+        let t = term(10, 3, b"one\r\ntwo\r\n\x1b[31mthree\x1b[0m\r\nfour\r\n> ");
+        let plain = |s: &str| {
+            let mut out = String::new();
+            let mut chars = s.chars();
+            while let Some(c) = chars.next() {
+                if c == '\x1b' {
+                    chars.by_ref().find(|c| *c == 'm');
+                } else {
+                    out.push(c);
+                }
+            }
+            out
+        };
+        let rows = |v: &ScreenView| v.lines.iter().map(|l| plain(l)).collect::<Vec<_>>();
+        let live = screen_view(&t, 0);
+        assert_eq!((live.cols, live.rows, live.history), (10, 3, 0));
+        assert_eq!(rows(&live), ["three", "four", ">"]);
+        assert_eq!(live.cursor, Some((2, 2)));
+        assert!(live.lines[0].contains(";31"), "{:?}", live.lines[0]);
+        let all = screen_view(&t, 100);
+        assert_eq!(rows(&all), ["one", "two", "three", "four", ">"]);
+        assert_eq!((all.history, all.cursor), (2, Some((4, 2))));
+        let alt = screen_view(&term(10, 3, b"one\r\n\x1b[?1049h\x1b[?25l\x1b[Hfull"), 100);
+        assert_eq!(rows(&alt), ["full"]);
+        assert!(alt.alt_screen && alt.cursor.is_none() && alt.history == 0);
     }
 
     #[test]

@@ -18,3 +18,5 @@ pub mod search;
 pub mod session;
 pub mod tee;
 pub mod widget;
+
+pub use alacritty_terminal::term::TermMode;

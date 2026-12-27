@@ -4886,8 +4886,14 @@ impl App {
     fn serve_control(&mut self, ctx: &egui::Context) {
         let Some(control) = &self.control else { return };
         for request in control.requests() {
-            let control::Request::Start(tab) = request;
-            self.start_tab(ctx, TabId(tab));
+            match request {
+                control::Request::Start(tab) => self.start_tab(ctx, TabId(tab)),
+                control::Request::Park(tab) => {
+                    if let Err(why) = self.park_tab(ctx, TabId(tab)) {
+                        tracing::info!("tab {tab}: not parked: {}", why.why());
+                    }
+                }
+            }
         }
         let Some(control) = &self.control else { return };
         let sessions = self
@@ -4950,6 +4956,7 @@ impl App {
                         AgentState::DoneUnseen => "done",
                     },
                     "unseen": self.unseen_done.contains(&t.id),
+                    "parkable": self.park_check(t.id).is_ok(),
                 })
             })
             .collect();
@@ -4961,6 +4968,7 @@ impl App {
             })).collect::<Vec<_>>(),
             "tabs": tabs,
             "active": self.ws.active.map(|t| t.0),
+            "accounts": self.control_accounts(),
             "theme": {
                 "name": self.cfg.theme.name,
                 "bg": hex(theme.bg),
@@ -4969,6 +4977,78 @@ impl App {
                 "ansi": (0..16u8).map(|i| hex(theme.indexed(i))).collect::<Vec<_>>(),
             },
         })
+    }
+
+    /// The rail's usage meters, for [`Self::control_tabs`]. No ages, only
+    /// whether a reading is old: every change here is sent to each client.
+    #[cfg(unix)]
+    fn control_accounts(&self) -> Vec<serde_json::Value> {
+        use claude_watch::{ClaudeWatch, Freshness};
+        use serde_json::json;
+        const OLD_MINUTES: i64 = 30;
+        let now = jiff::Timestamp::now();
+        let codex = self
+            .codex
+            .accounts
+            .iter()
+            .filter(|_| self.cfg.codex.enabled)
+            .map(|a| {
+                let old = a
+                    .updated
+                    .is_none_or(|at| at.elapsed().as_secs() as i64 / 60 > OLD_MINUTES);
+                json!({
+                    "agent": "codex",
+                    "name": a.name.as_deref().unwrap_or("default"),
+                    "stale": old || a.error.is_some(),
+                    "windows": a.windows.iter().map(|w| json!({
+                        "label": w.label.strip_prefix("codex ").unwrap_or(&w.label),
+                        "percent": w.used_percent.round(),
+                        "critical": w.used_percent >= 100.0,
+                        "resets_at": w.resets_at,
+                    })).collect::<Vec<_>>(),
+                })
+            });
+        let claude = self.claude.accounts.iter().map(|a| {
+            let limits = a.usage.iter().flat_map(|u| &u.limits);
+            json!({
+                "agent": "claude",
+                "name": a.profile.name,
+                "stale": match ClaudeWatch::freshness(a, now) {
+                    Freshness::Live(m) | Freshness::Cache(m) => m > OLD_MINUTES,
+                    Freshness::None => true,
+                },
+                "windows": limits.map(|limit| {
+                    let read = ClaudeWatch::reading(a, limit, now);
+                    json!({
+                        "label": limit.label(),
+                        "percent": read.percent.round(),
+                        "critical": read.critical,
+                        "resets_at": read.resets.map(|at| at.as_second()),
+                    })
+                }).collect::<Vec<_>>(),
+            })
+        });
+        codex.chain(claude).collect()
+    }
+
+    /// A close asked for through the window and one asked for with a signal
+    /// end the same way, but only the first arrives as an event. Both are
+    /// written down here: the state file's clean-shutdown marker is only true
+    /// if one of them happened.
+    fn close_if_asked(&mut self, ctx: &egui::Context) {
+        if self.closing
+            || !(self.terminating.load(Ordering::Relaxed)
+                || ctx.input(|i| i.viewport().close_requested()))
+        {
+            return;
+        }
+        self.closing = true;
+        // Save now rather than leaving it to the drop. A signal at logout
+        // races the compositor going away, and a frame that never finishes
+        // writes nothing.
+        self.persist_all();
+        self.paste_image.clean_up();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     /// Start a tab that is not running, as showing it would: a parked agent
@@ -5583,6 +5663,9 @@ impl eframe::App for App {
     /// move and parked tabs to start then.
     #[cfg(unix)]
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // Behind a locked screen there is no frame to notice it in, and a
+        // logout or shutdown from there would kill the app unsaved.
+        self.close_if_asked(ctx);
         // Longer than the heartbeat of a window that is drawing.
         if self.control.is_none() || self.last_drawn.elapsed() < Duration::from_millis(1500) {
             return;
@@ -5607,22 +5690,7 @@ impl eframe::App for App {
         self.drain_events();
 
         let ctx = ui.ctx().clone();
-        // A close asked for through the window and one asked for with a
-        // signal end the same way, but only the first arrives as an event.
-        // Both are written down here: the state file's clean-shutdown marker
-        // is only true if one of them happened.
-        if !self.closing
-            && (self.terminating.load(Ordering::Relaxed)
-                || ctx.input(|i| i.viewport().close_requested()))
-        {
-            self.closing = true;
-            // Save now rather than leaving it to the drop. A signal at logout
-            // races the compositor going away, and a frame that never
-            // finishes writes nothing.
-            self.persist_all();
-            self.paste_image.clean_up();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
+        self.close_if_asked(&ctx);
         self.periodic_refresh(&ctx);
         self.handle_dropped_files(&ctx);
         self.deliver_pasted_images();
